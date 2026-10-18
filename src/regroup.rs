@@ -5,6 +5,7 @@
 //! mapping of up to `max_merge_count` script lines onto subtitle runs.
 
 use crate::batch::Segment;
+use rayon::prelude::*;
 
 struct Sub {
     text: String,
@@ -130,7 +131,6 @@ struct Lcs {
     rows: Vec<u64>,
     words: usize,
     len: usize,
-    s: Vec<u64>,
 }
 
 impl Lcs {
@@ -143,7 +143,6 @@ impl Lcs {
             rows: Vec::new(),
             words,
             len: pattern.len(),
-            s: vec![!0u64; words],
         };
         for (i, &c) in pattern.iter().enumerate() {
             let slot = l.slot(c);
@@ -167,7 +166,12 @@ impl Lcs {
         i
     }
 
-    fn feed(&mut self, text: &[char]) {
+    /// the state before any text: all ones
+    fn start(&self) -> Vec<u64> {
+        vec![!0u64; self.words]
+    }
+
+    fn feed(&self, state: &mut [u64], text: &[char]) {
         for &c in text {
             let slot = self.slot(c);
             if self.keys[slot] == u32::MAX {
@@ -175,7 +179,7 @@ impl Lcs {
             }
             let row = &self.rows[self.slot_row[slot] as usize * self.words..][..self.words];
             let mut carry = 0u64;
-            for (s, &r) in self.s.iter_mut().zip(row) {
+            for (s, &r) in state.iter_mut().zip(row) {
                 let u = *s & r;
                 let (t1, c1) = s.overflowing_add(u);
                 let (t2, c2) = t1.overflowing_add(carry);
@@ -185,9 +189,9 @@ impl Lcs {
         }
     }
 
-    fn lcs(&self) -> usize {
+    fn lcs(&self, state: &[u64]) -> usize {
         let mut n = 0;
-        for (w, s) in self.s.iter().enumerate() {
+        for (w, s) in state.iter().enumerate() {
             let bits = self.len.saturating_sub(w * 64).min(64);
             let mask = if bits == 64 { !0 } else { (1u64 << bits) - 1 };
             n += (!s & mask).count_ones() as usize;
@@ -233,22 +237,21 @@ impl Dp<'_> {
 
     /// `get_best_sub_n`; the joined subs grow one sub at a time, so one LCS
     /// pass scores every count
-    fn best_sub_n(&mut self, sp: usize, n_script: usize, last_sp: usize, sub: usize, max_subs: usize, last_sub: usize) -> (f64, usize) {
+    fn best_sub_n(&self, lcs: &Lcs, sp: usize, n_script: usize, last_sp: usize, sub: usize, max_subs: usize, last_sub: usize) -> (f64, usize) {
         let mut best = 0.0;
         let mut best_used = 1;
-        let end = self.script.len().min(sp + n_script);
-        let line: Vec<char> = self.script[sp.min(end)..end].concat();
-        let mut lcs = Lcs::new(&line);
+        let line_len = lcs.len;
+        let mut state = lcs.start();
         let mut base_len = 0;
         let remaining = last_sub as i64 - sub as i64;
         let top = (max_subs as i64).min(remaining);
         for n_sub in 1..=top.max(0) as usize {
             // get_base clamps to the end of the subs
             if let Some(piece) = self.subs.get(sub + n_sub - 1) {
-                lcs.feed(piece);
+                lcs.feed(&mut state, piece);
                 base_len += piece.len();
             }
-            let cur = ratio(base_len, line.len(), lcs.lcs()) / 100.0 * line.len().min(base_len) as f64;
+            let cur = ratio(base_len, line_len, lcs.lcs(&state)) / 100.0 * line_len.min(base_len) as f64;
             let tot = cur + self.score(sp + n_script, last_sp, sub + n_sub, last_sub);
             if tot > best {
                 best = tot;
@@ -258,22 +261,25 @@ impl Dp<'_> {
         (best, best_used)
     }
 
-    /// `calc_best_score`
-    fn score(&mut self, sp: usize, last_sp: usize, sub: usize, last_sub: usize) -> f64 {
-        if sp >= self.script.len() || sub >= self.subs.len() {
+    /// Score of a state already computed: rows below `last_sp` and columns
+    /// below `last_sub` live in the memo, anything past either end scores 0.
+    fn score(&self, sp: usize, last_sp: usize, sub: usize, last_sub: usize) -> f64 {
+        if sp >= self.script.len() || sub >= self.subs.len() || sp >= last_sp || sub >= last_sub {
             return 0.0;
         }
-        let k = self.idx(sp, sub);
-        if let Some(m) = self.memo[k] {
-            return m.score;
-        }
+        self.memo[self.idx(sp, sub)].expect("scored state").score
+    }
+
+    /// `calc_best_score` of one state; it reads only states of later script
+    /// positions, so the states of one script position are independent
+    fn calc(&self, pats: &[Lcs], sp: usize, last_sp: usize, sub: usize, last_sub: usize) -> Memo {
         let mm = self.max_merge;
         let (mut best, mut best_sub, mut best_script) = (0.0, 1, 1);
         let remaining = last_sp as i64 - sp as i64;
         let top = (mm as i64).min(remaining);
         for n_script in 1..=top.max(0) as usize {
             let max_subs = if n_script == 1 { mm } else { 1 };
-            let (s, u) = self.best_sub_n(sp, n_script, last_sp, sub, max_subs, last_sub);
+            let (s, u) = self.best_sub_n(&pats[n_script - 1], sp, n_script, last_sp, sub, max_subs, last_sub);
             if s > best {
                 best = s;
                 best_sub = u;
@@ -282,22 +288,45 @@ impl Dp<'_> {
         }
         if best_script > 1 {
             // one more fitting
-            let (s, u) = self.best_sub_n(sp, best_script, last_sp, sub, mm, last_sub);
+            let (s, u) = self.best_sub_n(&pats[best_script - 1], sp, best_script, last_sp, sub, mm, last_sub);
             if s > best {
                 best = s;
                 best_sub = u;
             }
         }
-        self.memo[k] = Some(Memo {
+        Memo {
             score: best,
             used_sub: best_sub,
             used_script: best_script,
-        });
-        let b = &mut self.best[sp - self.sp0];
-        if best >= b.map_or(0.0, |b| b.0) {
-            *b = Some((best, sub));
         }
-        best
+    }
+
+    /// Score every state of script position `sp` (columns `first_sub..last_sub`),
+    /// on all cores when the row is wide.
+    fn fill_row(&mut self, sp: usize, last_sp: usize, first_sub: usize, last_sub: usize) {
+        // the script lines of each count are the same for every column: build their tables once
+        let top = (self.max_merge as i64).min(last_sp as i64 - sp as i64).max(0) as usize;
+        let pats: Vec<Lcs> = (1..=top)
+            .map(|n| {
+                let end = self.script.len().min(sp + n);
+                Lcs::new(&self.script[sp.min(end)..end].concat())
+            })
+            .collect();
+        let row: Vec<Memo> = if last_sub - first_sub >= 256 {
+            (first_sub..last_sub).into_par_iter().map(|sub| self.calc(&pats, sp, last_sp, sub, last_sub)).collect()
+        } else {
+            (first_sub..last_sub).map(|sub| self.calc(&pats, sp, last_sp, sub, last_sub)).collect()
+        };
+        // columns go from the last to the first, a tie goes to the smaller one
+        for sub in (first_sub..last_sub).rev() {
+            let m = row[sub - first_sub];
+            let k = self.idx(sp, sub);
+            self.memo[k] = Some(m);
+            let b = &mut self.best[sp - self.sp0];
+            if m.score >= b.map_or(0.0, |b| b.0) {
+                *b = Some((m.score, sub));
+            }
+        }
     }
 
     fn best_path(&self, mut sp: usize, n: usize, last_sp: usize, last_sub: usize) -> Vec<(usize, usize)> {
@@ -340,9 +369,7 @@ fn find(script: &[Vec<char>], subs: &[Vec<char>], mm: usize, first_sp: usize, la
         best: vec![None; end - start + 1],
     };
     for sp in (start..end).rev() {
-        for sub in (first_sub..last_sub).rev() {
-            dp.score(sp, end, sub, last_sub);
-        }
+        dp.fill_row(sp, end, first_sub, last_sub);
     }
     let path = dp.best_path(start, end - start, end, last_sub);
     let Some(&(sp, sub)) = path.iter().take_while(|p| p.0 <= mid).last() else {
