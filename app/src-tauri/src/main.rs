@@ -14,6 +14,7 @@ use tauri::{Manager, State};
 #[serde(default)]
 struct Settings {
     asr: String,
+    vad: String,
     device: String,
     /// utterances per ASR batch; None = the model's default for the device
     batch_size: Option<usize>,
@@ -21,6 +22,7 @@ struct Settings {
     lang_ext: String,
     overwrite: bool,
     respect_grouping: bool,
+    word_timestamps: bool,
     /// None = next to each audio file
     output_dir: Option<PathBuf>,
     models_dir: PathBuf,
@@ -39,12 +41,14 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             asr: "kitsune-p0.05b".into(),
+            vad: "pyannote".into(),
             device: default_device().into(),
             batch_size: None,
             format: "srt".into(),
             lang_ext: "ja".into(),
             overwrite: true,
             respect_grouping: false,
+            word_timestamps: false,
             output_dir: None,
             models_dir: find_models(),
             cuda_dir: None,
@@ -99,6 +103,7 @@ fn start_server(s: &Settings) -> Result<String, String> {
         port: s.port,
         model: ModelArgs {
             asr: s.asr.parse()?,
+            vad: s.vad.parse()?,
             device: s.device.parse()?,
             models: s.models_dir.clone(),
             batch_size: s.batch_size,

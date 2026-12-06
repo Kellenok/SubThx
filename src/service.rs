@@ -661,23 +661,38 @@ pub fn cleanup_subfail(outputs: &[PathBuf]) -> Vec<PathBuf> {
 /// Put `dir` first on PATH so ONNX Runtime finds the CUDA/cuDNN DLLs there
 /// (they are loaded lazily through the normal search path).
 pub fn add_dll_dir(dir: &Path) -> Result<(), String> {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![dir.to_path_buf()];
+    let mut dirs = vec![abs.clone()];
     dirs.extend(std::env::split_paths(&path));
     std::env::set_var("PATH", std::env::join_paths(dirs).map_err(|e| e.to_string())?);
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn SetDllDirectoryW(lpPathName: *const u16) -> i32;
+        }
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = abs.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            SetDllDirectoryW(wide.as_ptr());
+        }
+    }
     Ok(())
 }
 
 /// Model options shared by `sync`, `gen` and `serve`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ModelArgs {
-    /// speech recognition model: kitsune-p0.05b, kitsune-p0.1b, kitsune-p0.3b, parakeet-ultra, parakeet-redux, whisper-*
+    /// speech recognition model: kitsune-p0.05b, kitsune-p0.1b, kitsune-p0.3b, haas-ja-v1.0, parakeet-ultra, parakeet-redux, whisper-*
     #[arg(long, default_value = "kitsune-p0.05b")]
     pub asr: crate::pipeline::AsrModel,
+    /// voice activity detector: pyannote (speaker-aware, default) or firered
+    #[arg(long, default_value = "pyannote")]
+    pub vad: crate::pipeline::VadModel,
     /// cuda, directml or cpu
     #[arg(long, default_value = "cuda")]
     pub device: crate::vad::Device,
-    /// model folder (FireRedVAD, mel filterbank, kitsune-*)
+    /// model folder (pyannote-vad, FireRedVAD, mel filterbank, kitsune-*)
     #[arg(long, default_value = "models")]
     pub models: PathBuf,
     /// utterances per ASR batch (default: chosen from the free video memory, or free memory on the CPU)
@@ -692,6 +707,7 @@ impl ModelArgs {
     pub fn config(&self) -> crate::pipeline::Config {
         crate::pipeline::Config {
             asr: self.asr.clone(),
+            vad: self.vad,
             device: self.device,
             models: self.models.clone(),
             batch_size: self.batch_size,

@@ -13,6 +13,12 @@ pub struct Parakeet {
     dec: ort::session::Session,
     vocab: Vec<String>,
     blank: usize,
+    /// decoder recurrent state dimensions [state_layers, B, state_width]
+    /// (Parakeet LSTM: 2x640, Haas KDA: 2x20480)
+    state_layers: usize,
+    state_width: usize,
+    /// SentencePiece model with <0xXX> byte-fallback pieces (e.g. Haas)
+    byte_fallback: bool,
     max_tokens_per_step: i32,
     /// seconds spent in (preprocessor, encoder, decoder loop, decoder runs)
     pub profile: [f64; 4],
@@ -26,6 +32,21 @@ pub struct Parakeet {
 pub struct Chunk {
     pub start: usize,
     pub end: usize,
+}
+
+/// A timed word produced by ASR.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedWord {
+    pub text: String,
+    pub start_sample: usize,
+    pub end_sample: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TokenEmission {
+    id: usize,
+    frame_start: i64,
+    frame_end: i64,
 }
 
 fn err<E: std::fmt::Display>(e: E) -> String {
@@ -58,19 +79,42 @@ impl Parakeet {
         enc_device: Device,
         dec_device: Device,
     ) -> Result<Parakeet, String> {
-        let vocab_src = std::fs::read_to_string(dir.join("vocab.txt")).map_err(err)?;
-        let mut vocab = Vec::new();
-        for line in vocab_src.lines() {
-            let (tok, id) = line.rsplit_once(' ').ok_or("bad vocab line")?;
-            let id: usize = id.parse().map_err(err)?;
-            if vocab.len() <= id {
-                vocab.resize(id + 1, String::new());
+        let (vocab, blank, byte_fallback) = if dir.join("vocab.txt").exists() {
+            let vocab_src = std::fs::read_to_string(dir.join("vocab.txt")).map_err(err)?;
+            let mut vocab = Vec::new();
+            for line in vocab_src.lines() {
+                let (tok, id) = line.rsplit_once(' ').ok_or("bad vocab line")?;
+                let id: usize = id.parse().map_err(err)?;
+                if vocab.len() <= id {
+                    vocab.resize(id + 1, String::new());
+                }
+                vocab[id] = tok.replace('\u{2581}', " ");
             }
-            vocab[id] = tok.replace('\u{2581}', " ");
-        }
-        let blank = vocab.iter().position(|t| t == "<blk>").ok_or("no <blk> in vocab")?;
+            let blank = vocab.iter().position(|t| t == "<blk>").ok_or("no <blk> in vocab")?;
+            (vocab, blank, false)
+        } else if dir.join("tokenizer.model").exists() {
+            let mut vocab = load_spm_vocab(&dir.join("tokenizer.model"))?;
+            let blank = vocab.len();
+            vocab.push("<blk>".into());
+            (vocab, blank, true)
+        } else {
+            return Err(format!("{}: neither vocab.txt nor tokenizer.model found", dir.display()));
+        };
         let dec = crate::vad::session_with(&dir.join(decoder), dec_device, true)?;
         let dec_argmax = dec.outputs().iter().any(|o| o.name() == "token");
+        let (state_layers, state_width) = dec
+            .inputs()
+            .iter()
+            .find(|i| i.name() == "input_states_1")
+            .and_then(|i| match i.dtype() {
+                ort::value::ValueType::Tensor { shape, .. } if shape.len() == 3 => {
+                    let l = if shape[0] > 0 { shape[0] as usize } else { 2 };
+                    let w = if shape[2] > 0 { shape[2] as usize } else { 640 };
+                    Some((l, w))
+                }
+                _ => None,
+            })
+            .unwrap_or((2, 640));
         Ok(Parakeet {
             pre: if preprocessor.extension().is_some_and(|e| e == "onnx") {
                 Some(crate::vad::session(preprocessor, Device::Cpu)?)
@@ -87,6 +131,9 @@ impl Parakeet {
             dec_argmax,
             vocab,
             blank,
+            state_layers,
+            state_width,
+            byte_fallback,
             max_tokens_per_step: 10,
             profile: [0.0; 4],
         })
@@ -111,9 +158,10 @@ impl Parakeet {
         order.sort_by_key(|&i| chunks[i].end - chunks[i].start); // stable, like python sorted()
         let mut texts = vec![String::new(); chunks.len()];
         for batch in order.chunks(batch_size.max(1)) {
-            let out = self.batch(audio, chunks, batch)?;
-            for (&i, t) in batch.iter().zip(out) {
-                texts[i] = t;
+            let emissions = self.batch(audio, chunks, batch)?;
+            for (&i, em) in batch.iter().zip(&emissions) {
+                let ids: Vec<usize> = em.iter().map(|e| e.id).collect();
+                texts[i] = self.detokenize(&ids);
             }
             done += batch.len();
             on_batch(done)?;
@@ -121,7 +169,96 @@ impl Parakeet {
         Ok(texts)
     }
 
-    fn batch(&mut self, audio: &crate::audio::Pcm, chunks: &[Chunk], idx: &[usize]) -> Result<Vec<String>, String> {
+    /// Transcribe `chunks` of `audio` returning word-level timestamps per chunk.
+    pub fn transcribe_words_with(
+        &mut self,
+        audio: &crate::audio::Pcm,
+        chunks: &[Chunk],
+        batch_size: usize,
+        on_batch: &mut dyn FnMut(usize) -> Result<(), String>,
+    ) -> Result<Vec<Vec<TimedWord>>, String> {
+        let mut done = 0;
+        let mut order: Vec<usize> = (0..chunks.len()).collect();
+        order.sort_by_key(|&i| chunks[i].end - chunks[i].start);
+        let mut words = vec![Vec::new(); chunks.len()];
+        for batch in order.chunks(batch_size.max(1)) {
+            let emissions = self.batch(audio, chunks, batch)?;
+            for (&i, em) in batch.iter().zip(&emissions) {
+                words[i] = tokens_to_words(&self.vocab, self.blank, &chunks[i], em);
+            }
+            done += batch.len();
+            on_batch(done)?;
+        }
+        Ok(words)
+    }
+
+    /// Transcribe `chunks` of `audio` returning per-token frame timestamps per chunk.
+    pub fn transcribe_tokens_with(
+        &mut self,
+        audio: &crate::audio::Pcm,
+        chunks: &[Chunk],
+        batch_size: usize,
+        on_batch: &mut dyn FnMut(usize) -> Result<(), String>,
+    ) -> Result<Vec<Vec<TimedWord>>, String> {
+        let mut done = 0;
+        let mut order: Vec<usize> = (0..chunks.len()).collect();
+        order.sort_by_key(|&i| chunks[i].end - chunks[i].start);
+        let mut toks = vec![Vec::new(); chunks.len()];
+        for batch in order.chunks(batch_size.max(1)) {
+            let emissions = self.batch(audio, chunks, batch)?;
+            for (&i, em) in batch.iter().zip(&emissions) {
+                let c = &chunks[i];
+                let clen = c.end.saturating_sub(c.start);
+                let mut out = Vec::new();
+                let mut raw_bytes: Vec<u8> = Vec::new();
+                let mut byte_start: i64 = 0;
+                let mut byte_end: i64 = 0;
+                let flush_bytes = |rb: &mut Vec<u8>, bs: i64, be: i64, out: &mut Vec<TimedWord>| {
+                    if !rb.is_empty() {
+                        let s = String::from_utf8_lossy(rb).into_owned();
+                        out.push(TimedWord {
+                            text: s,
+                            start_sample: c.start + (bs.max(0) as usize * FRAME_SAMPLES).min(clen),
+                            end_sample: c.start + (be.max(bs + 1) as usize * FRAME_SAMPLES).min(clen),
+                        });
+                        rb.clear();
+                    }
+                };
+                for e in em {
+                    if e.id == self.blank || e.id >= self.vocab.len() {
+                        continue;
+                    }
+                    let tok = &self.vocab[e.id];
+                    if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+                        if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                            if raw_bytes.is_empty() {
+                                byte_start = e.frame_start;
+                            }
+                            byte_end = e.frame_end;
+                            raw_bytes.push(b);
+                            continue;
+                        }
+                    }
+                    flush_bytes(&mut raw_bytes, byte_start, byte_end, &mut out);
+                    if tok.starts_with('<') && tok.ends_with('>') {
+                        continue;
+                    }
+                    out.push(TimedWord {
+                        text: tok.clone(),
+                        start_sample: c.start + (e.frame_start.max(0) as usize * FRAME_SAMPLES).min(clen),
+                        end_sample: c.start + (e.frame_end.max(e.frame_start + 1) as usize * FRAME_SAMPLES).min(clen),
+                    });
+                }
+                flush_bytes(&mut raw_bytes, byte_start, byte_end, &mut out);
+                toks[i] = out;
+            }
+            done += batch.len();
+            on_batch(done)?;
+        }
+        Ok(toks)
+    }
+
+    fn batch(&mut self, audio: &crate::audio::Pcm, chunks: &[Chunk], idx: &[usize]) -> Result<Vec<Vec<TokenEmission>>, String> {
         let b = idx.len();
         let t0 = std::time::Instant::now();
         let (feats, flens, fshape) = if let Some(mel) = &self.mel {
@@ -155,12 +292,13 @@ impl Parakeet {
 
         // 3. greedy TDT, all utterances in lockstep (SubPlz vectorised loop)
         let vocab_size = self.vocab.len();
+        let (sl, sw) = (self.state_layers, self.state_width);
         let mut t_idx = vec![0i64; b];
-        let mut state1 = vec![0f32; 2 * b * 640];
-        let mut state2 = vec![0f32; 2 * b * 640];
+        let mut state1 = vec![0f32; sl * b * sw];
+        let mut state2 = vec![0f32; sl * b * sw];
         let mut last_token = vec![self.blank as i32; b];
         let target_length = vec![1i32; b];
-        let mut tokens: Vec<Vec<usize>> = vec![Vec::new(); b];
+        let mut emissions: Vec<Vec<TokenEmission>> = vec![Vec::new(); b];
         let mut emitted = vec![0i32; b];
         let max_steps = elens.iter().max().copied().unwrap_or(0) * 2 + 50;
         let mut steps = 0;
@@ -184,8 +322,8 @@ impl Parakeet {
                     "encoder_outputs" => ort::value::TensorRef::from_array_view(([b, dim, 1], &enc_slice[..])).map_err(err)?,
                     "targets" => ort::value::TensorRef::from_array_view(([b, 1], &last_token[..])).map_err(err)?,
                     "target_length" => ort::value::TensorRef::from_array_view(([b], &target_length[..])).map_err(err)?,
-                    "input_states_1" => ort::value::TensorRef::from_array_view(([2, b, 640], &state1[..])).map_err(err)?,
-                    "input_states_2" => ort::value::TensorRef::from_array_view(([2, b, 640], &state2[..])).map_err(err)?
+                    "input_states_1" => ort::value::TensorRef::from_array_view(([sl, b, sw], &state1[..])).map_err(err)?,
+                    "input_states_2" => ort::value::TensorRef::from_array_view(([sl, b, sw], &state2[..])).map_err(err)?
                 ])
                 .map_err(err)?;
             self.profile[3] += td.elapsed().as_secs_f64();
@@ -212,12 +350,16 @@ impl Parakeet {
                 }
                 let (tok, dur) = picks[k];
                 if tok != self.blank {
-                    tokens[k].push(tok);
+                    emissions[k].push(TokenEmission {
+                        id: tok,
+                        frame_start: t_idx[k],
+                        frame_end: t_idx[k] + dur.max(1),
+                    });
                     last_token[k] = tok as i32;
-                    for l in 0..2 {
-                        let o = (l * b + k) * 640;
-                        state1[o..o + 640].copy_from_slice(&s1[o..o + 640]);
-                        state2[o..o + 640].copy_from_slice(&s2[o..o + 640]);
+                    for l in 0..sl {
+                        let o = (l * b + k) * sw;
+                        state1[o..o + sw].copy_from_slice(&s1[o..o + sw]);
+                        state2[o..o + sw].copy_from_slice(&s2[o..o + sw]);
                     }
                     emitted[k] += 1;
                 }
@@ -231,7 +373,7 @@ impl Parakeet {
             }
         }
         self.profile[2] += t0.elapsed().as_secs_f64();
-        Ok(tokens.iter().map(|t| self.detokenize(t)).collect())
+        Ok(emissions)
     }
 
     fn onnx_features(&mut self, audio: &crate::audio::Pcm, chunks: &[Chunk], idx: &[usize]) -> Result<(Vec<f32>, Vec<i64>, Vec<usize>), String> {
@@ -257,6 +399,22 @@ impl Parakeet {
 
     /// onnx_asr `_decode_tokens` text, then SubPlz's `.strip()`.
     fn detokenize(&self, ids: &[usize]) -> String {
+        if self.byte_fallback {
+            let mut bytes = Vec::with_capacity(ids.len() * 3);
+            for &id in ids {
+                if id == self.blank || id >= self.vocab.len() {
+                    continue;
+                }
+                let p = &self.vocab[id];
+                if let Some(b) = parse_byte_token(p) {
+                    bytes.push(b);
+                } else if !(p.starts_with('<') && p.ends_with('>')) {
+                    bytes.extend_from_slice(p.as_bytes());
+                }
+            }
+            let s = String::from_utf8_lossy(&bytes);
+            return crate::batch::py_strip(&s).to_string();
+        }
         let joined: Vec<char> = ids.iter().flat_map(|&i| self.vocab[i].chars()).collect();
         // re.sub(r"\A\s|\s\B|(\s)\b", lambda m: " " if m.group(1) else "", s)
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
@@ -275,6 +433,65 @@ impl Parakeet {
     }
 }
 
+fn parse_byte_token(tok: &str) -> Option<u8> {
+    if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+        u8::from_str_radix(&tok[3..5], 16).ok()
+    } else {
+        None
+    }
+}
+
+/// Minimal SentencePiece protobuf reader: extracts field 1 (piece string) from
+/// each repeated SentencePiece entry (field 1 of ModelProto).
+fn load_spm_vocab(path: &Path) -> Result<Vec<String>, String> {
+    fn varint(b: &[u8], i: &mut usize) -> Result<u64, String> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let &c = b.get(*i).ok_or("truncated varint in tokenizer.model")?;
+            *i += 1;
+            v |= ((c & 0x7f) as u64) << shift;
+            if c & 0x80 == 0 {
+                return Ok(v);
+            }
+        }
+        Err("varint too long in tokenizer.model".into())
+    }
+    fn fields(b: &[u8]) -> Result<Vec<(u64, &[u8])>, String> {
+        let (mut i, mut out) = (0, Vec::new());
+        while i < b.len() {
+            let key = varint(b, &mut i)?;
+            match key & 7 {
+                0 => {
+                    varint(b, &mut i)?;
+                }
+                1 => i = i.checked_add(8).filter(|&n| n <= b.len()).ok_or("truncated fixed64")?,
+                5 => i = i.checked_add(4).filter(|&n| n <= b.len()).ok_or("truncated fixed32")?,
+                2 => {
+                    let n = varint(b, &mut i)? as usize;
+                    let end = i.checked_add(n).filter(|&e| e <= b.len()).ok_or("truncated length-delimited field")?;
+                    out.push((key >> 3, &b[i..end]));
+                    i = end;
+                }
+                w => return Err(format!("unsupported protobuf wire type {w} in tokenizer.model")),
+            }
+        }
+        Ok(out)
+    }
+    let bytes = std::fs::read(path).map_err(err)?;
+    let mut vocab = Vec::new();
+    for (field, msg) in fields(&bytes)? {
+        if field == 1 {
+            let piece = fields(msg)?.into_iter().find(|(f, _)| *f == 1).map(|(_, p)| p).unwrap_or(&[]);
+            let s = String::from_utf8(piece.to_vec()).map_err(err)?;
+            vocab.push(s.replace('\u{2581}', " "));
+        }
+    }
+    if vocab.is_empty() {
+        return Err(format!("{}: no pieces found", path.display()));
+    }
+    Ok(vocab)
+}
+
 /// np.argmax: first maximum
 fn argmax(v: &[f32]) -> usize {
     let mut m = 0;
@@ -284,4 +501,104 @@ fn argmax(v: &[f32]) -> usize {
         }
     }
     m
+}
+
+/// FastConformer 8x subsampling at 10 ms mel hop = 80 ms (1280 samples at 16 kHz) per encoder frame.
+const FRAME_SAMPLES: usize = 1280;
+
+fn is_opening_punct(s: &str) -> bool {
+    matches!(s.chars().next(), Some('(' | '[' | '{' | '«' | '„' | '“' | '‘' | '¿' | '¡'))
+}
+
+fn tokens_to_words(vocab: &[String], blank: usize, chunk: &Chunk, emissions: &[TokenEmission]) -> Vec<TimedWord> {
+    let mut words: Vec<TimedWord> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_start_frame: Option<i64> = None;
+    let mut cur_end_frame: i64 = 0;
+    let chunk_len = chunk.end.saturating_sub(chunk.start);
+
+    let flush = |cur_text: &mut String, cur_start_frame: &mut Option<i64>, cur_end_frame: i64, words: &mut Vec<TimedWord>| {
+        let trimmed = crate::batch::py_strip(cur_text);
+        if !trimmed.is_empty() {
+            if let Some(st_frame) = *cur_start_frame {
+                let mut start_s = chunk.start + (st_frame.max(0) as usize * FRAME_SAMPLES).min(chunk_len);
+                let mut end_s = chunk.start + (cur_end_frame.max(st_frame + 1) as usize * FRAME_SAMPLES).min(chunk_len);
+                if let Some(prev) = words.last() {
+                    start_s = start_s.max(prev.end_sample);
+                }
+                if end_s <= start_s {
+                    end_s = (start_s + FRAME_SAMPLES).min(chunk.end).max(start_s);
+                }
+                words.push(TimedWord {
+                    text: trimmed.to_string(),
+                    start_sample: start_s,
+                    end_sample: end_s,
+                });
+            }
+        }
+        cur_text.clear();
+        *cur_start_frame = None;
+    };
+
+    for em in emissions {
+        if em.id == blank || em.id >= vocab.len() {
+            continue;
+        }
+        let tok = &vocab[em.id];
+        if tok.starts_with('<') && tok.ends_with('>') {
+            continue;
+        }
+        let starts_with_space = tok.starts_with(' ');
+        let raw_content = if starts_with_space { &tok[1..] } else { tok.as_str() };
+        if raw_content.is_empty() {
+            flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut words);
+            continue;
+        }
+        let is_pure_punct = raw_content.chars().all(|c| !c.is_alphanumeric() && c != '_');
+        let starts_new_word = starts_with_space && (!is_pure_punct || is_opening_punct(raw_content));
+
+        if starts_new_word {
+            flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut words);
+            cur_text.push_str(raw_content);
+            cur_start_frame = Some(em.frame_start);
+            cur_end_frame = em.frame_end;
+        } else if cur_start_frame.is_none() {
+            cur_text.push_str(raw_content);
+            cur_start_frame = Some(em.frame_start);
+            cur_end_frame = em.frame_end;
+        } else {
+            cur_text.push_str(raw_content);
+            cur_end_frame = cur_end_frame.max(em.frame_end);
+        }
+    }
+    flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut words);
+    words
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+
+    #[test]
+    fn groups_subwords_and_punctuation() {
+        let vocab: Vec<String> = ["<blk>", " Hel", "lo", ",", " (", "world", ")", "!"].iter().map(|s| s.to_string()).collect();
+        let chunk = Chunk { start: 1600, end: 1600 + 20 * FRAME_SAMPLES };
+        let em = vec![
+            TokenEmission { id: 1, frame_start: 0, frame_end: 2 },
+            TokenEmission { id: 2, frame_start: 2, frame_end: 4 },
+            TokenEmission { id: 3, frame_start: 4, frame_end: 5 },
+            TokenEmission { id: 4, frame_start: 6, frame_end: 7 },
+            TokenEmission { id: 5, frame_start: 7, frame_end: 10 },
+            TokenEmission { id: 6, frame_start: 10, frame_end: 11 },
+            TokenEmission { id: 7, frame_start: 11, frame_end: 12 },
+        ];
+        let words = tokens_to_words(&vocab, 0, &chunk, &em);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Hello,");
+        assert_eq!(words[0].start_sample, 1600);
+        assert_eq!(words[0].end_sample, 1600 + 5 * FRAME_SAMPLES);
+        assert_eq!(words[1].text, "(world)!");
+        assert_eq!(words[1].start_sample, 1600 + 6 * FRAME_SAMPLES);
+        assert_eq!(words[1].end_sample, 1600 + 12 * FRAME_SAMPLES);
+    }
 }

@@ -24,12 +24,14 @@ const host = {
     return {
       settings: {
         asr: "kitsune-p0.05b",
+        vad: "pyannote",
         device: "cuda",
         batch_size: null,
         format: "srt",
         lang_ext: "ja",
         overwrite: true,
         respect_grouping: false,
+        word_timestamps: false,
         output_dir: null,
         models_dir: "models",
         cuda_dir: null,
@@ -123,9 +125,12 @@ const MODEL_HINTS = {
   "kitsune-p0.05b": "m005",
   "kitsune-p0.1b": "m01",
   "kitsune-p0.3b": "m03",
+  "parakeet-ja": "mParakeetJa",
+  "haas-ja-v1.0": "mHaasJa",
   "parakeet-ultra": "mUltra",
   "parakeet-redux": "mRedux",
   "whisper-ja-anime-v0.3": "mWhisperAnime",
+  "whisper-ja-760m": "mWhisperJa760m",
   "whisper-large-v3-turbo": "mWhisperTurbo",
   "whisper-thewhisper-large-v3-turbo": "mTheWhisper",
 };
@@ -240,12 +245,12 @@ function renderEngine() {
 
 async function loadModel() {
   if (!state.snap?.api) return;
-  const { asr, device, batch_size } = state.snap.settings;
+  const { asr, vad, device, batch_size } = state.snap.settings;
   state.loading = true;
   state.loadError = null;
   renderEngine();
   try {
-    await api("/v1/models/load", { method: "POST", body: { asr, device, batch_size: batch_size || 0 } });
+    await api("/v1/models/load", { method: "POST", body: { asr, vad: vad || "pyannote", device, batch_size: batch_size || 0 } });
   } catch (e) {
     state.loadError = e.message;
     toast(t("modelFailedToast", errorText(e.message)));
@@ -311,6 +316,7 @@ async function post(job) {
         lang_ext: s.lang_ext || null,
         output_dir: s.output_dir,
         respect_grouping: s.respect_grouping,
+        word_timestamps: s.word_timestamps || false,
         language: s.language || null,
       },
     });
@@ -810,7 +816,7 @@ async function saveSettings(patch) {
   const prev = state.snap.settings;
   const next = { ...prev, ...patch };
   state.snap = await host.save(next);
-  if (next.asr !== prev.asr || next.device !== prev.device || next.batch_size !== prev.batch_size) {
+  if (next.asr !== prev.asr || next.vad !== prev.vad || next.device !== prev.device || next.batch_size !== prev.batch_size) {
     loadModel();
     // the file each model loads (and so its size) depends on the device
     if (next.device !== prev.device) refreshCatalog().then(() => $("#settings").open && renderSettings());
@@ -1174,6 +1180,7 @@ function renderSettings() {
           select(t("subLanguage"), language, languages.map((c) => ({ value: c, label: languageLabel(c) })), setLanguage),
         ),
         stackRow(t("model"), null, modelPicker()),
+        row(t("vad"), t("vadHint"), seg("vad", s.vad || "pyannote", [["pyannote", "Pyannote"], ["firered", "FireRed"]], (v) => saveSettings({ vad: v }))),
         row(t("device"), deviceHint(), seg("device", s.device, Object.entries(DEVICES), chooseDevice)),
         row(
           t("batch"),
@@ -1203,6 +1210,7 @@ function renderSettings() {
         ),
         switchRow(t("overwrite"), t("overwriteHint"), "overwrite"),
         switchRow(t("grouping"), t("groupingHint"), "respect_grouping"),
+        switchRow(t("wordTimestamps"), t("wordTimestampsHint"), "word_timestamps"),
         row(t("outDir"), s.output_dir || t("nextToAudio"), pathControl(s.output_dir, "output_dir")),
       ),
       group(

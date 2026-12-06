@@ -60,6 +60,9 @@ struct Args {
     /// how deep --respect-grouping searches: 6 suits audiobooks, 15 subtitles with songs
     #[arg(long, default_value_t = 6)]
     respect_grouping_count: usize,
+    /// generate word-level timestamps (one cue per word)
+    #[arg(long, alias = "word-level-timestamps")]
+    word_timestamps: bool,
     /// also write the per-chapter transcripts as JSON (<output>.transcripts.json)
     #[arg(long)]
     transcripts: bool,
@@ -118,7 +121,7 @@ fn prepare_output(path: &Path, overwrite: bool) -> Result<bool, String> {
     Ok(ok)
 }
 
-fn transcribe_audio(a: &Args, engine: &mut Option<Engine>, audio: &Path) -> Result<Transcribed, String> {
+fn transcribe_audio(a: &Args, engine: &mut Option<Engine>, audio: &Path, word_timestamps: bool) -> Result<Transcribed, String> {
     if let Some(cache) = &a.cache_dir {
         return service::from_subplz_cache(cache, audio, &a.cache_model);
     }
@@ -127,11 +130,13 @@ fn transcribe_audio(a: &Args, engine: &mut Option<Engine>, audio: &Path) -> Resu
         eprintln!("models loaded in {:.2}s", e.load_seconds);
         *engine = Some(e);
     }
+    let e = engine.as_mut().unwrap();
+    e.set_word_timestamps(word_timestamps);
     let language = a
         .language
         .clone()
         .unwrap_or_else(|| subthx::pipeline::model_info(&a.model.asr).languages[0].to_string());
-    let tr = service::transcribe(engine.as_mut().unwrap(), audio, &language, &mut |_, _| Ok(()))?;
+    let tr = service::transcribe(e, audio, &language, &mut |_, _| Ok(()))?;
     if let Some(tm) = &tr.timings {
         eprintln!(
             "  {:.2} h audio: decode {:.2}s, VAD {:.2}s ({} chunks), ASR {:.2}s ({:.0}x)",
@@ -182,10 +187,10 @@ fn ensure_model(a: &Args) -> Result<(), String> {
 
 fn run(a: Args, sync: bool) -> Result<(), String> {
     let t0 = Instant::now();
+    subthx::cuda::use_downloaded(&a.model.models)?;
     if let Some(dir) = &a.model.cuda_dir {
         service::add_dll_dir(dir)?;
     }
-    subthx::cuda::use_downloaded(&a.model.models)?;
     ensure_model(&a)?;
     let fmt = format_of(&a);
     let jobs = jobs(&a, sync)?;
@@ -228,9 +233,10 @@ fn run_gen(a: &Args, fmt: Format, job: &Job, engine: &mut Option<Engine>) -> Res
         return Ok(());
     }
     eprintln!("{}", audio.display());
-    let tr = transcribe_audio(a, engine, audio)?;
+    let tr = transcribe_audio(a, engine, audio, a.word_timestamps)?;
     dump_transcripts(a, &out, &tr)?;
-    let segs = service::gen(&tr, !subthx::pipeline::breaks_lines(&a.model.asr));
+    let shift = !subthx::pipeline::breaks_lines(&a.model.asr) && !a.word_timestamps;
+    let segs = service::gen(&tr, shift);
     service::write_subs(&out, &segs, fmt)?;
     eprintln!("wrote {} ({} cues)", out.display(), segs.len());
     Ok(())
@@ -247,7 +253,7 @@ fn run_sync(a: &Args, fmt: Format, job: &Job, engine: &mut Option<Engine>) -> Re
     let mut trs = Vec::new();
     for (audio, out) in job.audios.iter().zip(&outs) {
         eprintln!("{}", audio.display());
-        let tr = transcribe_audio(a, engine, audio)?;
+        let tr = transcribe_audio(a, engine, audio, false)?;
         dump_transcripts(a, out, &tr)?;
         trs.push(tr);
     }

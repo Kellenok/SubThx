@@ -185,6 +185,8 @@ pub struct Whisper {
     /// where each session runs (both the model's device unless overridden, see `load`)
     enc_device: Device,
     dec_device: Device,
+    /// generate word-level timestamps (one cue per word)
+    pub word_timestamps: bool,
     /// seconds in (features, encoder, decoder, alignment)
     pub profile: [f64; 4],
 }
@@ -275,6 +277,7 @@ impl Whisper {
             median_width: cfg["median_filter_width"].as_u64().unwrap_or(7) as usize,
             enc_device,
             dec_device,
+            word_timestamps: false,
             profile: [0.0; 4],
         })
     }
@@ -299,6 +302,10 @@ impl Whisper {
         if std::env::var_os("SUBTHX_WHISPER_TS").is_none() {
             self.timestamps = on;
         }
+    }
+
+    pub fn set_word_timestamps(&mut self, on: bool) {
+        self.word_timestamps = on;
     }
 
     /// Transcribe in `language` (ISO 639-1) from now on.
@@ -786,6 +793,40 @@ impl Whisper {
                 _ => chunk_of(base + wd.peak),
             };
             timed.push((wd.text.as_str(), base + wd.start, base + wd.end, c));
+        }
+
+        if self.word_timestamps {
+            let mut out: Vec<Utterance> = Vec::new();
+            for (text, st, en, c_idx) in timed {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let chunk = &chunks[w.idx[c_idx]];
+                let is_pure_punct = trimmed.chars().all(|c| !c.is_alphanumeric());
+                if is_pure_punct {
+                    if let Some(prev) = out.last_mut() {
+                        prev.text.push_str(trimmed);
+                        let end_sample = ((en * RATE as f64) as usize).clamp(chunk.start, chunk.end);
+                        prev.end = prev.end.max(end_sample);
+                        continue;
+                    }
+                }
+                let mut start = ((st * RATE as f64) as usize).clamp(chunk.start, chunk.end);
+                let mut end = ((en * RATE as f64) as usize).clamp(chunk.start, chunk.end);
+                if let Some(p) = out.last() {
+                    start = start.max(p.end);
+                }
+                if end <= start {
+                    end = (start + RATE / 10).min(chunk.end).max(start);
+                }
+                out.push(Utterance {
+                    start,
+                    end,
+                    text: trimmed.to_string(),
+                });
+            }
+            return out;
         }
 
         let mut out: Vec<Utterance> = Vec::new();

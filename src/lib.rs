@@ -15,6 +15,7 @@ pub mod media;
 pub mod mel;
 pub mod npy;
 pub mod pipeline;
+pub mod pyannote_vad;
 pub mod pyrepr;
 pub mod regroup;
 pub mod server;

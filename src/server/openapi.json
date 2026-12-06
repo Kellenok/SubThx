@@ -30,7 +30,8 @@
           "format": { "type": "string", "enum": ["srt", "vtt"], "default": "srt", "description": "Format of written files." },
           "overwrite": { "type": "boolean", "default": false, "description": "Replace existing files; the previous one is kept as .old." },
           "respect_grouping": { "type": "boolean", "default": false, "description": "Regroup cues into whole sentences of the book (single text source)." },
-          "respect_grouping_count": { "type": "integer", "default": 6, "description": "Search depth for respect_grouping; 15 suits subtitles with songs." }
+          "respect_grouping_count": { "type": "integer", "default": 6, "description": "Search depth for respect_grouping; 15 suits subtitles with songs." },
+          "word_timestamps": { "type": "boolean", "default": false, "description": "One cue per word (gen mode only)." }
         }
       },
       "Status": {

@@ -11,31 +11,60 @@ use serde::Deserialize;
 
 use crate::cuda::Progress;
 
-const ORG: &str = "subthx";
-
-/// Where a model's files are: `folder` in `repo`, plus `extra` files at the
-/// repo root (the mel filterbanks Kitsune and Parakeet use).
+/// Where a model's files are: `repo` is `<org>/<repo>` on Hugging Face.
+/// For subthx repos, `files` is None and `manifest.json` lists every file;
+/// for external repos (e.g. Sanami/haas-ja-onnx), `files` lists the pinned
+/// (remote_path, size, sha256) entries saved under `<models>/<folder>/`.
 pub struct Source {
     pub repo: &'static str,
     pub folder: String,
     pub extra: &'static [&'static str],
+    pub extra_repo: Option<&'static str>,
+    pub files: Option<&'static [(&'static str, u64, &'static str)]>,
 }
+
+/// Pinned files from Sanami/haas-ja-onnx (fp16 for GPU, int8dyn_mm for CPU, SentencePiece tokenizer).
+const HAAS_JA_V1_FILES: &[(&str, u64, &str)] = &[
+    ("tokenizer.model", 279_711, "9bd7bcdff62e43200001cd4c258d22e475b7b3b1e0f64f8be8e6e046f402f38c"),
+    ("fp16/encoder.onnx", 42_205_249, "7a97385c7d83541d43ed2b40549307af8e4618da79c3b2b9c622e47b98e7c0ab"),
+    ("fp16/encoder.onnx.data", 1_217_707_520, "7a96f9f6ad721dee4afdc5741ba3c68f10aadb4333c77b1c6b231253b781d25d"),
+    ("fp16/decoder_joint.onnx", 146_608, "dff2125313a125ec72cd72679430f062ea4c57daff13b6b31023bb90d52a6bf1"),
+    ("fp16/decoder_joint.onnx.data", 19_234_316, "aff781e9a3026b424e29f3307cd02caeec52cbedc81a9923a6b9d5ecd3c386d1"),
+    ("int8dyn_mm/encoder.onnx", 3_290_376, "c7b06fc8c46a6f81c19042c951c044f328b146e98bff7ec8b597ce5054ab4d21"),
+    ("int8dyn_mm/encoder.onnx.data", 878_346_240, "7f685192e80f31896df46a6230a0d7a2fd3e77eeaa452f5b84c4956383f32301"),
+    ("int8dyn_mm/decoder_joint.onnx", 195_374, "f98b6a11912296d7939825cd72ce599fbdcbdbb8f9bf01085aa2c60c37bd0d76"),
+    ("int8dyn_mm/decoder_joint.onnx.data", 12_860_952, "fd6e3e4431a3d4aa6264a20376f9e1da7f8667b7817b7ea6edc0ec8de2b7928c"),
+];
 
 /// The source of a catalog model (None: not published).
 pub fn source(id: &str) -> Option<Source> {
+    let sub = |repo: &'static str, extra: &'static [&'static str]| Source {
+        repo,
+        folder: id.to_string(),
+        extra,
+        extra_repo: None,
+        files: None,
+    };
     let s = match id {
-        "kitsune-p0.05b" | "kitsune-p0.1b" | "kitsune-p0.3b" => Source { repo: "kitsune-onnx", folder: id.to_string(), extra: &["nemo80_fbanks.npy"] },
-        "parakeet-ultra" | "parakeet-redux" => Source { repo: "parakeet-v3-onnx", folder: id.to_string(), extra: &["nemo128_fbanks.npy"] },
-        "whisper-ja-anime-v0.3" => Source { repo: "whisper-ja-anime-onnx", folder: id.to_string(), extra: &[] },
-        "whisper-large-v3-turbo" => Source { repo: "whisper-large-v3-turbo-onnx", folder: id.to_string(), extra: &[] },
-        "whisper-thewhisper-large-v3-turbo" => Source { repo: "thewhisper-large-v3-turbo-onnx", folder: id.to_string(), extra: &[] },
+        "kitsune-p0.05b" | "kitsune-p0.1b" | "kitsune-p0.3b" => sub("subthx/kitsune-onnx", &["nemo80_fbanks.npy"]),
+        "parakeet-ultra" | "parakeet-redux" => sub("subthx/parakeet-v3-onnx", &["nemo128_fbanks.npy"]),
+        "haas-ja-v1.0" => Source {
+            repo: "Sanami/haas-ja-onnx",
+            folder: id.to_string(),
+            extra: &["nemo128_fbanks.npy"],
+            extra_repo: Some("subthx/parakeet-v3-onnx"),
+            files: Some(HAAS_JA_V1_FILES),
+        },
+        "whisper-ja-anime-v0.3" => sub("subthx/whisper-ja-anime-onnx", &[]),
+        "whisper-large-v3-turbo" => sub("subthx/whisper-large-v3-turbo-onnx", &[]),
+        "whisper-thewhisper-large-v3-turbo" => sub("subthx/thewhisper-large-v3-turbo-onnx", &[]),
         _ => return None,
     };
     Some(s)
 }
 
 /// The voice activity model every transcription needs.
-const VAD_REPO: &str = "firered-vad-onnx";
+const VAD_REPO: &str = "subthx/firered-vad-onnx";
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -49,7 +78,7 @@ struct Entry {
 }
 
 fn manifest(agent: &ureq::Agent, repo: &str) -> Result<Manifest, String> {
-    let url = format!("https://huggingface.co/{ORG}/{repo}/resolve/main/manifest.json");
+    let url = format!("https://huggingface.co/{repo}/resolve/main/manifest.json");
     let body = agent
         .get(&url)
         .call()
@@ -60,15 +89,31 @@ fn manifest(agent: &ureq::Agent, repo: &str) -> Result<Manifest, String> {
     serde_json::from_str(&body).map_err(|e| format!("{url}: {e}"))
 }
 
-/// The files of `id` that are not in `models` yet, as (repo, path, entry).
-fn wanted(agent: &ureq::Agent, models: &Path, id: &str) -> Result<Vec<(&'static str, String, u64, String)>, String> {
-    let src = source(id).ok_or_else(|| format!("{id}: not in the subthx repos"))?;
+/// The files of `id` that are not in `models` yet, as (repo, remote_path, local_path, size, sha256).
+fn wanted(agent: &ureq::Agent, models: &Path, id: &str) -> Result<Vec<(&'static str, String, String, u64, String)>, String> {
+    let src = source(id).ok_or_else(|| format!("{id}: not in the model repos"))?;
     let mut out = vec![];
-    let main = manifest(agent, src.repo)?;
-    for (path, e) in main.files {
-        let mine = path.starts_with(&format!("{}/", src.folder)) || src.extra.contains(&path.as_str());
-        if mine {
-            out.push((src.repo, path, e.size, e.sha256));
+    if let Some(pinned) = src.files {
+        for &(remote, size, sha) in pinned {
+            out.push((src.repo, remote.to_string(), format!("{}/{remote}", src.folder), size, sha.to_string()));
+        }
+        if let Some(er) = src.extra_repo {
+            if !src.extra.is_empty() {
+                let em = manifest(agent, er)?;
+                for (path, e) in em.files {
+                    if src.extra.contains(&path.as_str()) {
+                        out.push((er, path.clone(), path, e.size, e.sha256));
+                    }
+                }
+            }
+        }
+    } else {
+        let main = manifest(agent, src.repo)?;
+        for (path, e) in main.files {
+            let mine = path.starts_with(&format!("{}/", src.folder)) || src.extra.contains(&path.as_str());
+            if mine {
+                out.push((src.repo, path.clone(), path, e.size, e.sha256));
+            }
         }
     }
     if out.is_empty() {
@@ -77,10 +122,10 @@ fn wanted(agent: &ureq::Agent, models: &Path, id: &str) -> Result<Vec<(&'static 
     // the VAD's files only: the repo's root config.json is for the counter
     let vad = manifest(agent, VAD_REPO)?;
     for (path, e) in vad.files.into_iter().filter(|(p, _)| p.starts_with("firered_")) {
-        out.push((VAD_REPO, path, e.size, e.sha256));
+        out.push((VAD_REPO, path.clone(), path, e.size, e.sha256));
     }
     // files already in place (same size; they only get there verified)
-    out.retain(|(_, path, size, _)| std::fs::metadata(models.join(path)).map(|m| m.len() != *size).unwrap_or(true));
+    out.retain(|(_, _, local, size, _)| std::fs::metadata(models.join(local)).map(|m| m.len() != *size).unwrap_or(true));
     Ok(out)
 }
 
@@ -90,24 +135,18 @@ fn wanted(agent: &ureq::Agent, models: &Path, id: &str) -> Result<Vec<(&'static 
 pub fn download(models: &Path, id: &str, progress: &mut dyn FnMut(&Progress) -> Result<(), String>) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let agent = crate::cuda::agent();
-    let src = source(id).ok_or_else(|| format!("{id}: not in the subthx repos"))?;
+    let src = source(id).ok_or_else(|| format!("{id}: not in the model repos"))?;
     // the Hub counts a download as a request to the repo's root config.json
     // (its download stats); a HEAD is enough, and a missing file is no error
     for repo in [src.repo, VAD_REPO] {
-        let _ = agent.head(&format!("https://huggingface.co/{ORG}/{repo}/resolve/main/config.json")).call();
+        let _ = agent.head(&format!("https://huggingface.co/{repo}/resolve/main/config.json")).call();
     }
     let files = wanted(&agent, models, id)?;
-    // Hugging Face counts downloads by requests to a repo's root config.json
-    // (HEAD or GET): one per repo the model's files come from
-    let src = source(id).ok_or_else(|| format!("{id}: not in the subthx repos"))?;
-    for repo in [src.repo, VAD_REPO] {
-        agent.head(&format!("https://huggingface.co/{ORG}/{repo}/resolve/main/config.json")).call().ok();
-    }
-    let mut st = Progress { total: files.iter().map(|f| f.2).sum(), files: files.len(), stage: "downloading", ..Progress::default() };
-    for (i, (repo, path, size, sha)) in files.iter().enumerate() {
+    let mut st = Progress { total: files.iter().map(|f| f.3).sum(), files: files.len(), stage: "downloading", ..Progress::default() };
+    for (i, (repo, remote, local, size, sha)) in files.iter().enumerate() {
         st.file = i + 1;
-        let url = format!("https://huggingface.co/{ORG}/{repo}/resolve/main/{path}");
-        let dst = path.split('/').fold(models.to_path_buf(), |p, part| p.join(part));
+        let url = format!("https://huggingface.co/{repo}/resolve/main/{remote}");
+        let dst = local.split('/').fold(models.to_path_buf(), |p, part| p.join(part));
         if let Some(dir) = dst.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }

@@ -124,6 +124,9 @@ pub struct JobRequest {
     pub language: Option<String>,
     /// search depth for respect_grouping (default 6; 15 for subtitles with songs)
     pub respect_grouping_count: Option<usize>,
+    /// generate word-level timestamps (one cue per word)
+    #[serde(default)]
+    pub word_timestamps: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -243,6 +246,7 @@ impl Job {
 #[derive(Clone, Debug, Serialize)]
 struct ModelState {
     asr: String,
+    vad: String,
     device: String,
     loaded: bool,
     load_seconds: Option<f64>,
@@ -256,7 +260,7 @@ enum Msg {
     Unload(oneshot::Sender<()>),
 }
 
-type CacheKey = (PathBuf, u64, Option<SystemTime>, String, String, String);
+type CacheKey = (PathBuf, u64, Option<SystemTime>, String, String, String, String, bool);
 
 struct Worker {
     cfg: Config,
@@ -345,11 +349,12 @@ impl Worker {
                     self.set_model(|m| m.busy = None);
                 }
                 Msg::Load(cfg, reply) => {
-                    if cfg.asr != self.cfg.asr || cfg.device != self.cfg.device || cfg.batch_size != self.cfg.batch_size {
+                    if cfg.asr != self.cfg.asr || cfg.vad != self.cfg.vad || cfg.device != self.cfg.device || cfg.batch_size != self.cfg.batch_size {
                         self.unload();
                         self.cfg = cfg;
                         self.set_model(|m| {
                             m.asr = self.cfg.asr.to_string();
+                            m.vad = self.cfg.vad.to_string();
                             m.device = self.cfg.device.to_string();
                             m.load_seconds = None;
                         });
@@ -364,10 +369,10 @@ impl Worker {
         }
     }
 
-    fn cache_key(&self, audio: &Path, language: &str) -> Option<CacheKey> {
+    fn cache_key(&self, audio: &Path, language: &str, word_timestamps: bool) -> Option<CacheKey> {
         let p = std::fs::canonicalize(audio).ok()?;
         let md = std::fs::metadata(&p).ok()?;
-        Some((p, md.len(), md.modified().ok(), self.cfg.asr.to_string(), self.cfg.device.to_string(), language.into()))
+        Some((p, md.len(), md.modified().ok(), self.cfg.asr.to_string(), self.cfg.vad.to_string(), self.cfg.device.to_string(), language.into(), word_timestamps))
     }
 
     fn transcribe(&mut self, job: &Job, i: usize, audio: &Path, st: &mut Stages) -> Result<Transcribed, String> {
@@ -376,7 +381,8 @@ impl Worker {
             .language
             .clone()
             .unwrap_or_else(|| crate::pipeline::model_info(&self.cfg.asr).languages[0].to_string());
-        let key = self.cache_key(audio, &language);
+        let word_ts = job.req.word_timestamps && job.req.mode == Mode::Gen;
+        let key = self.cache_key(audio, &language, word_ts);
         if let Some(k) = &key {
             if let Some(pos) = self.cache.iter().position(|(c, _)| c == k) {
                 let hit = self.cache.remove(pos);
@@ -410,6 +416,7 @@ impl Worker {
             });
             Ok(())
         };
+        self.engine.as_mut().unwrap().set_word_timestamps(word_ts);
         let tr = service::transcribe(self.engine.as_mut().unwrap(), audio, &language, &mut progress)?;
         if let Some(tm) = &tr.timings {
             st.decode += tm.decode;
@@ -460,7 +467,7 @@ impl Worker {
                 (s.files, s.matches)
             }
             Mode::Gen => {
-                let shift = !crate::pipeline::breaks_lines(&self.cfg.asr);
+                let shift = !crate::pipeline::breaks_lines(&self.cfg.asr) && !req.word_timestamps;
                 (trs.iter().map(|t| service::gen(t, shift)).collect(), vec![])
             }
         };
@@ -1109,6 +1116,7 @@ async fn models(State(app): State<Shared>) -> Json<serde_json::Value> {
 #[derive(Deserialize)]
 struct LoadRequest {
     asr: Option<String>,
+    vad: Option<String>,
     device: Option<String>,
     batch_size: Option<usize>,
 }
@@ -1118,11 +1126,15 @@ async fn models_load(State(app): State<Shared>, body: Option<Json<LoadRequest>>)
     {
         let m = app.model.lock().unwrap();
         cfg.asr = m.asr.parse().map_err(bad)?;
+        cfg.vad = m.vad.parse().map_err(bad)?;
         cfg.device = m.device.parse().map_err(bad)?;
     }
     if let Some(Json(r)) = body {
         if let Some(a) = r.asr {
             cfg.asr = a.parse().map_err(bad)?;
+        }
+        if let Some(v) = r.vad {
+            cfg.vad = v.parse().map_err(bad)?;
         }
         if let Some(d) = r.device {
             cfg.device = d.parse().map_err(bad)?;
@@ -1170,6 +1182,7 @@ async fn openai_transcribe(State(app): State<Shared>, mut mp: Multipart) -> ApiR
     use tokio::io::AsyncWriteExt;
     let mut file: Option<PathBuf> = None;
     let mut response_format = "json".to_string();
+    let mut word_timestamps = false;
     let mut cleanup = TempFile(None);
     while let Some(mut field) = mp.next_field().await.map_err(|e| bad(e.to_string()))? {
         match field.name().unwrap_or_default() {
@@ -1193,8 +1206,12 @@ async fn openai_transcribe(State(app): State<Shared>, mut mp: Multipart) -> ApiR
                 file = Some(path);
             }
             "response_format" => response_format = field.text().await.map_err(|e| bad(e.to_string()))?,
-            // model, language, prompt, temperature, timestamp_granularities: the
-            // loaded model is used, Japanese only
+            "timestamp_granularities[]" | "timestamp_granularities" => {
+                if field.text().await.map_err(|e| bad(e.to_string()))?.trim() == "word" {
+                    word_timestamps = true;
+                }
+            }
+            // model, language, prompt, temperature: the loaded model is used
             _ => {}
         }
     }
@@ -1213,6 +1230,7 @@ async fn openai_transcribe(State(app): State<Shared>, mut mp: Multipart) -> ApiR
         respect_grouping: false,
         respect_grouping_count: None,
         language: None,
+        word_timestamps,
     };
     // the job deletes the upload when it finishes
     cleanup.0 = None;
@@ -1305,6 +1323,7 @@ fn start(a: &ServeArgs) -> Result<Shared, String> {
         seq: AtomicU64::new(0),
         model: Mutex::new(ModelState {
             asr: cfg.asr.to_string(),
+            vad: cfg.vad.to_string(),
             device: cfg.device.to_string(),
             loaded: false,
             load_seconds: None,

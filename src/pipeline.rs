@@ -15,6 +15,10 @@ pub enum AsrModel {
     Kitsune(String),
     /// a parakeet-tdt-0.6b-v3 derivative in `models/parakeet-<name>` (128 mel bins)
     ParakeetV3(String),
+    /// NVIDIA parakeet-tdt-ja in `models/parakeet-ja` (80 mel bins)
+    ParakeetJa,
+    /// Haas-ja-v1.0 (FastConformer + KDA + TDT) in `models/haas-<name>` (128 mel bins)
+    Haas(String),
     /// an optimum ONNX export of a Whisper model in `models/whisper-<name>`
     Whisper(String),
 }
@@ -24,6 +28,8 @@ impl std::fmt::Display for AsrModel {
         match self {
             AsrModel::Kitsune(size) => write!(f, "kitsune-{size}"),
             AsrModel::ParakeetV3(name) => write!(f, "parakeet-{name}"),
+            AsrModel::ParakeetJa => write!(f, "parakeet-ja"),
+            AsrModel::Haas(name) => write!(f, "haas-{name}"),
             AsrModel::Whisper(name) => write!(f, "whisper-{name}"),
         }
     }
@@ -35,7 +41,9 @@ impl std::str::FromStr for AsrModel {
         match s {
             "kitsune-p0.05b" | "kitsune-p0.1b" | "kitsune-p0.3b" => Ok(AsrModel::Kitsune(s["kitsune-".len()..].to_string())),
             "parakeet-ultra" | "parakeet-redux" => Ok(AsrModel::ParakeetV3(s["parakeet-".len()..].to_string())),
-            "whisper-ja-anime-v0.3" | "whisper-large-v3-turbo" | "whisper-thewhisper-large-v3-turbo" => Ok(AsrModel::Whisper(s["whisper-".len()..].to_string())),
+            "parakeet-ja" => Ok(AsrModel::ParakeetJa),
+            "haas-ja-v1.0" => Ok(AsrModel::Haas(s["haas-".len()..].to_string())),
+            "whisper-ja-anime-v0.3" | "whisper-ja-760m" | "whisper-large-v3-turbo" | "whisper-thewhisper-large-v3-turbo" => Ok(AsrModel::Whisper(s["whisper-".len()..].to_string())),
             _ => Err(format!("unknown ASR model {s:?} ({})", CATALOG.iter().map(|m| m.id).collect::<Vec<_>>().join(", "))),
         }
     }
@@ -56,9 +64,12 @@ pub const CATALOG: &[ModelInfo] = &[
     ModelInfo { id: "kitsune-p0.05b", name: "Kitsune 0.05B", family: "kitsune", languages: &["ja"] },
     ModelInfo { id: "kitsune-p0.1b", name: "Kitsune 0.1B", family: "kitsune", languages: &["ja"] },
     ModelInfo { id: "kitsune-p0.3b", name: "Kitsune 0.3B", family: "kitsune", languages: &["ja"] },
+    ModelInfo { id: "parakeet-ja", name: "Parakeet JA", family: "parakeet", languages: &["ja"] },
+    ModelInfo { id: "haas-ja-v1.0", name: "Haas JA v1.0", family: "haas", languages: &["ja"] },
     ModelInfo { id: "parakeet-ultra", name: "Parakeet Ultra", family: "parakeet", languages: V3_LANGUAGES },
     ModelInfo { id: "parakeet-redux", name: "Parakeet Redux", family: "parakeet", languages: V3_LANGUAGES },
     ModelInfo { id: "whisper-ja-anime-v0.3", name: "Whisper JA Anime v0.3", family: "whisper", languages: &["ja"] },
+    ModelInfo { id: "whisper-ja-760m", name: "Whisper JA 760M", family: "whisper", languages: &["ja"] },
     ModelInfo { id: "whisper-large-v3-turbo", name: "Whisper Large v3 Turbo", family: "whisper", languages: WHISPER_LANGUAGES },
     // the languages of its model card: the fine-tune lost Japanese (it writes romaji)
     ModelInfo { id: "whisper-thewhisper-large-v3-turbo", name: "TheWhisper Large v3 Turbo", family: "whisper", languages: THEWHISPER_LANGUAGES },
@@ -189,6 +200,38 @@ pub fn parakeet_v3_files(dir: &Path, device: Device) -> (&'static str, &'static 
     (enc, dec, true)
 }
 
+/// (encoder file, decoder file) of a Haas ONNX export (Sanami/haas-ja-onnx layout)
+/// on `device`: fp16 on GPUs, int8dyn_mm on CPU, with fallbacks if only one variant is present.
+pub fn haas_files(dir: &Path, device: Device) -> (&'static str, &'static str) {
+    let order: &[(&str, &str)] = if device != Device::Cpu {
+        &[
+            ("fp16/encoder.onnx", "fp16/decoder_joint.onnx"),
+            ("fp32/encoder.onnx", "fp32/decoder_joint.onnx"),
+            ("int8wo/encoder.onnx", "int8wo/decoder_joint.onnx"),
+            ("int8dyn_mm/encoder.onnx", "int8dyn_mm/decoder_joint.onnx"),
+            ("int8dyn/encoder.onnx", "int8dyn/decoder_joint.onnx"),
+            ("int4/encoder.onnx", "int4/decoder_joint.onnx"),
+            ("encoder.onnx", "decoder_joint.onnx"),
+        ]
+    } else {
+        &[
+            ("int8dyn_mm/encoder.onnx", "int8dyn_mm/decoder_joint.onnx"),
+            ("int8dyn/encoder.onnx", "int8dyn/decoder_joint.onnx"),
+            ("int8wo/encoder.onnx", "int8wo/decoder_joint.onnx"),
+            ("int4/encoder.onnx", "int4/decoder_joint.onnx"),
+            ("fp32/encoder.onnx", "fp32/decoder_joint.onnx"),
+            ("fp16/encoder.onnx", "fp16/decoder_joint.onnx"),
+            ("encoder.onnx", "decoder_joint.onnx"),
+        ]
+    };
+    for &(enc, dec) in order {
+        if dir.join(enc).exists() && dir.join(dec).exists() {
+            return (enc, dec);
+        }
+    }
+    order[0]
+}
+
 pub fn model_info(asr: &AsrModel) -> &'static ModelInfo {
     let id = asr.to_string();
     CATALOG.iter().find(|m| m.id == id).expect("every AsrModel is in the catalog")
@@ -219,6 +262,18 @@ pub fn model_size(models: &Path, asr: &AsrModel, device: Device) -> Option<u64> 
             let size = |f: &str| std::fs::metadata(dir.join(f)).ok().map(|m| m.len());
             Some(size(enc)? + size(dec)? + size(&format!("{dec}.data")).unwrap_or(0))
         }
+        AsrModel::ParakeetJa => {
+            let dir = models.join("parakeet-ja");
+            let size = |f: &str| std::fs::metadata(dir.join(f)).ok().map(|m| m.len());
+            Some(size("encoder-model.fp16.onnx")? + size("decoder_joint-model.fp16.onnx")?)
+        }
+        AsrModel::Haas(name) => {
+            let dir = models.join(format!("haas-{name}"));
+            let (enc, dec) = haas_files(&dir, device);
+            let size = |f: &str| std::fs::metadata(dir.join(f)).ok().map(|m| m.len());
+            let tok = size("tokenizer.model").or_else(|| size("vocab.txt"))?;
+            Some(size(enc)? + size(&format!("{enc}.data")).unwrap_or(0) + size(dec)? + size(&format!("{dec}.data")).unwrap_or(0) + tok)
+        }
         AsrModel::Whisper(name) => {
             let dir = models.join(format!("whisper-{name}"));
             WHISPER_FILES.iter().map(|f| std::fs::metadata(dir.join(f)).ok().map(|m| m.len())).sum()
@@ -226,11 +281,39 @@ pub fn model_size(models: &Path, asr: &AsrModel, device: Device) -> Option<u64> 
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VadModel {
+    #[default]
+    Pyannote,
+    Firered,
+}
+
+impl std::fmt::Display for VadModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            VadModel::Pyannote => f.write_str("pyannote"),
+            VadModel::Firered => f.write_str("firered"),
+        }
+    }
+}
+
+impl std::str::FromStr for VadModel {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "pyannote" => Ok(VadModel::Pyannote),
+            "firered" | "fireredvad" => Ok(VadModel::Firered),
+            other => Err(format!("unknown VAD '{other}'; expected pyannote or firered")),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub asr: AsrModel,
+    pub vad: VadModel,
     pub device: Device,
-    /// holds firered_vad*.onnx, firered_vad_cmvn.json, nemo80_fbanks.npy, kitsune-*/
+    /// holds pyannote-vad/, firered_vad*.onnx, firered_vad_cmvn.json, nemo80_fbanks.npy, kitsune-*/
     pub models: PathBuf,
     /// utterances per ASR batch; None = chosen from the free memory of the device
     pub batch_size: Option<usize>,
@@ -266,10 +349,17 @@ enum Asr {
     Whisper(crate::whisper::Whisper),
 }
 
+enum Vad {
+    FireRed {
+        cmvn: vad::Cmvn,
+        fbank: vad::Fbank,
+        model: vad::Model,
+    },
+    Pyannote(crate::pyannote_vad::PyannoteVad),
+}
+
 pub struct Engine {
-    cmvn: vad::Cmvn,
-    fbank: vad::Fbank,
-    vad: vad::Model,
+    vad: Vad,
     asr: Asr,
     /// what the model speaks: picks the audio track of a multi-track file
     languages: &'static [&'static str],
@@ -277,6 +367,8 @@ pub struct Engine {
     language: Option<String>,
     batch_size: usize,
     device: Device,
+    /// generate word-level timestamps (one cue per word)
+    pub word_timestamps: bool,
     /// seconds spent loading the models
     pub load_seconds: f64,
 }
@@ -287,17 +379,32 @@ pub const MODEL_MISSING: &str = "model_missing";
 impl Engine {
     pub fn load(cfg: &Config) -> Result<Engine, String> {
         // not downloaded yet: say so, not the OS's "file not found"
-        if model_size(&cfg.models, &cfg.asr, cfg.device).is_none() || !cfg.models.join("firered_vad.onnx").exists() {
+        let has_pyannote = crate::pyannote_vad::PyannoteVad::exists(&cfg.models);
+        let has_firered = cfg.models.join("firered_vad.onnx").exists();
+        if model_size(&cfg.models, &cfg.asr, cfg.device).is_none() || (!has_pyannote && !has_firered) {
             return Err(MODEL_MISSING.into());
         }
         let t = Instant::now();
-        // fp16 halves the VAD model time on GPUs (~0.5% of segment boundaries
-        // move by a few frames); the CPU keeps fp32
-        let fp16 = cfg.models.join("firered_vad.fp16.onnx");
-        let vad_path = if cfg.device != Device::Cpu && fp16.exists() {
-            fp16
+        let use_pyannote = cfg.vad == VadModel::Pyannote && has_pyannote;
+        if cfg.vad == VadModel::Pyannote && !has_pyannote {
+            eprintln!("pyannote-vad not found in {}; falling back to firered", cfg.models.display());
+        }
+        let vad = if use_pyannote {
+            Vad::Pyannote(crate::pyannote_vad::PyannoteVad::load(&cfg.models, cfg.device)?)
         } else {
-            cfg.models.join("firered_vad.onnx")
+            // fp16 halves the VAD model time on GPUs (~0.5% of segment boundaries
+            // move by a few frames); the CPU keeps fp32
+            let fp16 = cfg.models.join("firered_vad.fp16.onnx");
+            let vad_path = if cfg.device != Device::Cpu && fp16.exists() {
+                fp16
+            } else {
+                cfg.models.join("firered_vad.onnx")
+            };
+            Vad::FireRed {
+                cmvn: vad::Cmvn::load(&cfg.models.join("firered_vad_cmvn.json"))?,
+                fbank: vad::Fbank::new(),
+                model: vad::Model::load(&vad_path, cfg.device)?,
+            }
         };
         let mel = cfg.models.join("nemo80_fbanks.npy");
         let asr = match &cfg.asr {
@@ -318,6 +425,22 @@ impl Engine {
                     cfg.device,
                 )?)
             }
+            AsrModel::ParakeetJa => {
+                let dir = cfg.models.join("parakeet-ja");
+                Asr::Parakeet(Parakeet::load(&dir, &mel, cfg.device)?)
+            }
+            AsrModel::Haas(name) => {
+                let dir = cfg.models.join(format!("haas-{name}"));
+                let (enc, dec) = haas_files(&dir, cfg.device);
+                Asr::Parakeet(Parakeet::load_with(
+                    &dir,
+                    enc,
+                    dec,
+                    &cfg.models.join("nemo128_fbanks.npy"),
+                    cfg.device,
+                    cfg.device,
+                )?)
+            }
             AsrModel::Whisper(name) => {
                 let lang = model_info(&cfg.asr).languages[0];
                 let mut m = crate::whisper::Whisper::load(&cfg.models.join(format!("whisper-{name}")), lang, cfg.device)?;
@@ -329,9 +452,7 @@ impl Engine {
             }
         };
         Ok(Engine {
-            cmvn: vad::Cmvn::load(&cfg.models.join("firered_vad_cmvn.json"))?,
-            fbank: vad::Fbank::new(),
-            vad: vad::Model::load(&vad_path, cfg.device)?,
+            vad,
             asr,
             languages: model_info(&cfg.asr).languages,
             language: None,
@@ -347,6 +468,7 @@ impl Engine {
                 n
             }),
             device: cfg.device,
+            word_timestamps: false,
             load_seconds: t.elapsed().as_secs_f64(),
         })
     }
@@ -359,6 +481,14 @@ impl Engine {
         }
         self.language = Some(language.to_string());
         Ok(())
+    }
+
+    /// Enable or disable word-level timestamps for transcription.
+    pub fn set_word_timestamps(&mut self, on: bool) {
+        self.word_timestamps = on;
+        if let Asr::Whisper(m) = &mut self.asr {
+            m.set_word_timestamps(on);
+        }
     }
 
     /// Transcribe one audio file and split the cues into `chapters` (the
@@ -389,16 +519,21 @@ impl Engine {
 
         progress(Stage::Vad, 0.0)?;
         let t = Instant::now();
-        let probs = self.vad.probs_audio(&wav, &self.fbank, &self.cmvn)?;
-        let decisions = vad::PostConfig::default().process(&probs);
-        let chunks: Vec<Chunk> = vad::segments_samples(&decisions, wav.len())
-            .into_iter()
-            .map(|(start, end)| Chunk {
-                start,
-                end: end.min(wav.len()),
-            })
-            .filter(|c| c.end > c.start)
-            .collect();
+        let chunks: Vec<Chunk> = match &mut self.vad {
+            Vad::Pyannote(py) => py.segment(&wav)?,
+            Vad::FireRed { cmvn, fbank, model } => {
+                let probs = model.probs_audio(&wav, fbank, cmvn)?;
+                let decisions = vad::PostConfig::default().process(&probs);
+                vad::segments_samples(&decisions, wav.len())
+                    .into_iter()
+                    .map(|(start, end)| Chunk {
+                        start,
+                        end: end.min(wav.len()),
+                    })
+                    .filter(|c| c.end > c.start)
+                    .collect()
+            }
+        };
         tm.vad = t.elapsed().as_secs_f64();
         tm.chunks = chunks.len();
 
@@ -408,7 +543,16 @@ impl Engine {
         let mut on_batch = |done: usize| progress(Stage::Asr, done as f64 / n);
         let with_chunks = |texts: Vec<String>| -> Vec<(usize, usize, String)> { chunks.iter().zip(texts).map(|(c, t)| (c.start, c.end, t)).collect() };
         let utterances = match &mut self.asr {
-            Asr::Parakeet(m) => with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?),
+            Asr::Parakeet(m) => {
+                if self.word_timestamps {
+                    m.transcribe_words_with(&wav, &chunks, self.batch_size, &mut on_batch)?
+                        .into_iter()
+                        .flat_map(|words| words.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
+                        .collect()
+                } else {
+                    with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?)
+                }
+            }
             Asr::Kitsune(m) => with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?),
             // an encoder-decoder: windows of 30 s, far heavier per item
             Asr::Whisper(m) => m
