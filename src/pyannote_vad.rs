@@ -45,7 +45,7 @@ impl PyannoteVad {
         let bilstm = session_with(&lstm_path, run_dev, true)?;
 
         let (sinc_batch, lstm_batch) = if run_dev == Device::Cuda {
-            let free_mib = crate::sysmem::free_vram(false).unwrap_or(4096 << 20) >> 20;
+            let free_mib = crate::sysmem::free_vram(true).unwrap_or(4096 << 20) >> 20;
             if free_mib >= 7500 {
                 (32, 400)
             } else if free_mib >= 4000 {

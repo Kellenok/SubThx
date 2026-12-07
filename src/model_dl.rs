@@ -63,8 +63,15 @@ pub fn source(id: &str) -> Option<Source> {
     Some(s)
 }
 
-/// The voice activity model every transcription needs.
+/// The voice activity models every transcription needs (pyannote default + firered fallback).
 const VAD_REPO: &str = "subthx/firered-vad-onnx";
+const PYANNOTE_VAD_REPO: &str = "subthx/pyannote-vad-onnx";
+/// Japanese punctuation restoration / sentence-boundary splitting for non-Whisper JA models.
+const JA_PUNCT_REPO: &str = "subthx/ja-punct-onnx";
+
+fn needs_ja_punct(id: &str) -> bool {
+    id.starts_with("kitsune-") || id.starts_with("haas-") || id == "parakeet-ja"
+}
 
 #[derive(Deserialize)]
 struct Manifest {
@@ -120,9 +127,19 @@ fn wanted(agent: &ureq::Agent, models: &Path, id: &str) -> Result<Vec<(&'static 
         return Err(format!("{id}: no files in {}", src.repo));
     }
     // the VAD's files only: the repo's root config.json is for the counter
+    let pyannote = manifest(agent, PYANNOTE_VAD_REPO)?;
+    for (path, e) in pyannote.files.into_iter().filter(|(p, _)| p.starts_with("pyannote-vad/")) {
+        out.push((PYANNOTE_VAD_REPO, path.clone(), path, e.size, e.sha256));
+    }
     let vad = manifest(agent, VAD_REPO)?;
     for (path, e) in vad.files.into_iter().filter(|(p, _)| p.starts_with("firered_")) {
         out.push((VAD_REPO, path.clone(), path, e.size, e.sha256));
+    }
+    if needs_ja_punct(id) {
+        let punct = manifest(agent, JA_PUNCT_REPO)?;
+        for (path, e) in punct.files.into_iter().filter(|(p, _)| p.starts_with("ja-punct/")) {
+            out.push((JA_PUNCT_REPO, path.clone(), path, e.size, e.sha256));
+        }
     }
     // files already in place (same size; they only get there verified)
     out.retain(|(_, _, local, size, _)| std::fs::metadata(models.join(local)).map(|m| m.len() != *size).unwrap_or(true));
@@ -138,7 +155,11 @@ pub fn download(models: &Path, id: &str, progress: &mut dyn FnMut(&Progress) -> 
     let src = source(id).ok_or_else(|| format!("{id}: not in the model repos"))?;
     // the Hub counts a download as a request to the repo's root config.json
     // (its download stats); a HEAD is enough, and a missing file is no error
-    for repo in [src.repo, VAD_REPO] {
+    let mut ping_repos = vec![src.repo, PYANNOTE_VAD_REPO, VAD_REPO];
+    if needs_ja_punct(id) {
+        ping_repos.push(JA_PUNCT_REPO);
+    }
+    for repo in ping_repos {
         let _ = agent.head(&format!("https://huggingface.co/{repo}/resolve/main/config.json")).call();
     }
     let files = wanted(&agent, models, id)?;

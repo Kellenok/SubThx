@@ -503,7 +503,7 @@ impl Whisper {
                 }
                 seqs[k].push(tok);
                 text_len[k] += (tok < self.eot) as usize;
-                if text_len[k] >= limits[k] || seqs[k].len() >= MAX_TOKENS || cut_loop(&mut seqs[k]) {
+                if text_len[k] >= limits[k] || seqs[k].len() >= MAX_TOKENS || cut_loop(&mut seqs[k], self.eot) {
                     finished[k] = true;
                     continue;
                 }
@@ -928,18 +928,28 @@ const ROW_SHIFT: usize = 1;
 const TOKENS_PER_SECOND: f64 = 25.0;
 
 /// Whisper is looping when the end repeats an n-gram (n = 2..=8) three
-/// times, or one token six times: the repeats are cut off, and true says
-/// the sequence is over.
-fn cut_loop(seq: &mut Vec<i64>) -> bool {
-    let len = seq.len();
-    for n in 1..=8 {
+/// Text-token repetition detector: ignores timestamp tokens (`>= eot`) so
+/// loops across consecutive `<t0> phrase <t1> <t1> phrase <t2>` segments are
+/// caught too. Triggers when any n-gram (n in 1..=24) repeats consecutively
+/// (6x for 1 token, 3x for 2..=24 tokens), truncating `seq` right after the
+/// first copy of the repeated phrase.
+fn cut_loop(seq: &mut Vec<i64>, eot: i64) -> bool {
+    let text_pos: Vec<usize> = seq.iter().enumerate().filter_map(|(i, &t)| (t < eot).then_some(i)).collect();
+    let tlen = text_pos.len();
+    for n in 1..=24 {
         let reps = if n == 1 { 6 } else { 3 };
-        if len < reps * n {
+        if tlen < reps * n {
             continue;
         }
-        let last = &seq[len - n..];
-        if (1..reps).all(|r| &seq[len - (r + 1) * n..len - r * n] == last) {
-            seq.truncate(len - (reps - 1) * n);
+        let tail_start = tlen - n;
+        let is_repeat = (1..reps).all(|r| {
+            let base = tlen - (r + 1) * n;
+            (0..n).all(|j| seq[text_pos[base + j]] == seq[text_pos[tail_start + j]])
+        });
+        if is_repeat {
+            let keep_text = tlen - (reps - 1) * n;
+            let cut_at = text_pos[keep_text - 1] + 1;
+            seq.truncate(cut_at);
             return true;
         }
     }
