@@ -568,7 +568,12 @@ impl Engine {
                 }
             }
             Asr::Kitsune(m) => {
-                if let Some(punct) = &mut self.ja_punct {
+                if self.word_timestamps {
+                    m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?
+                        .into_iter()
+                        .flat_map(|toks| toks.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
+                        .collect()
+                } else if let Some(punct) = &mut self.ja_punct {
                     let per_chunk = m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?;
                     punct.split_chunks(&chunks, &per_chunk)?
                 } else {

@@ -69,6 +69,21 @@ BOOK3_SRT = Path(r"E:\audiobooks\さようなら、私たちに優しくなか�
 BOOK3_START = 0
 BOOK3_SECONDS = 35 * 60
 
+YT_GT_DIR = WORK / "youtube_gt"
+YT1_VID = Path(r"G:\JP\asb-whisper\SyncCache\c5cEmBG5bb0.webm")
+YT1_SRT = YT_GT_DIR / "yt_tedx_17m.gt.srt"
+YT1_AUTO = YT_GT_DIR / "yt_tedx_17m.yt_auto.srt"
+YT2_VID = Path(r"G:\JP\asb-whisper\SyncCache\VQLwZkh4OO8.webm")
+YT2_TXT = YT_GT_DIR / "yt_vlog_19m.gt.txt"
+YT2_AUTO = YT_GT_DIR / "yt_vlog_19m.yt_auto.srt"
+YT3_VID = Path(r"G:\JP\asb-whisper\SyncCache\bA20RgnMyuk.webm")
+YT3_TXT = YT_GT_DIR / "yt_hololive_10m.gt.txt"
+YT3_AUTO = YT_GT_DIR / "yt_hololive_10m.yt_auto.srt"
+YT4_VID = Path(r"G:\JP\asb-whisper\SyncCache\yr9cYwx6VmQ.webm")
+YT4_TXT = YT_GT_DIR / "yt_talkshow_15m.gt.txt"
+YT4_AUTO = YT_GT_DIR / "yt_talkshow_15m.yt_auto.srt"
+YT4_SECONDS = 15 * 60
+
 DEFAULT_MODELS = [
     "kitsune-p0.05b",
     "kitsune-p0.1b",
@@ -404,6 +419,28 @@ def eval_masked(ref_cues: list[tuple[float, float, str]], tr_path: Path, pad: fl
     return myers_levenshtein(ref, hyp), len(ref), myers_levenshtein(kref, khyp), len(kref)
 
 
+def eval_fulltext(raw_ref: str, tr_path: Path) -> tuple[int, int, int, int]:
+    """(edits, ref_chars, kana_edits, kana_ref_chars) against a full verbatim GT text file."""
+    chapters = json.loads(tr_path.read_text(encoding="utf-8"))
+    hyp_cues = [c for ch in chapters if ch for c in ch]
+    raw_hyp = "".join(c["text"] for c in hyp_cues)
+    ref = norm_ja(raw_ref)
+    hyp = norm_ja(raw_hyp)
+    kref = to_kana(raw_ref)
+    khyp = to_kana(raw_hyp)
+    return myers_levenshtein(ref, hyp), len(ref), myers_levenshtein(kref, khyp), len(kref)
+
+
+def eval_srt_vs_fulltext(raw_ref: str, hyp_srt: Path, max_s: float | None = None) -> tuple[int, int, int, int]:
+    """Evaluate an external SRT (e.g. YouTube auto-captions) against a full verbatim GT text."""
+    raw_hyp = "".join(t for _, _, t in parse_srt_clean(hyp_srt, max_s))
+    ref = norm_ja(raw_ref)
+    hyp = norm_ja(raw_hyp)
+    kref = to_kana(raw_ref)
+    khyp = to_kana(raw_hyp)
+    return myers_levenshtein(ref, hyp), len(ref), myers_levenshtein(kref, khyp), len(kref)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda")
@@ -418,6 +455,7 @@ def main():
     book1_wav = build_trimmed_clip("himawari_35m", BOOK1_M4B, BOOK1_SECONDS, BOOK1_START)
     book2_wav = build_trimmed_clip("shibou_35m", BOOK2_M4B, BOOK2_SECONDS, BOOK2_START)
     book3_wav = build_trimmed_clip("sayonara_35m", BOOK3_M4B, BOOK3_SECONDS, BOOK3_START)
+    yt4_wav = build_trimmed_clip("yt_talkshow_15m", YT4_VID, YT4_SECONDS)
 
     # (domain, slug, audio, kind, ref)
     items = [
@@ -432,9 +470,13 @@ def main():
         ("Audiobook", "himawari_35m", book1_wav, "masked", parse_srt_clean(BOOK1_SRT, BOOK1_START + BOOK1_SECONDS, BOOK1_START, skip_star=True)),
         ("Audiobook", "shibou_35m", book2_wav, "masked", parse_srt_clean(BOOK2_SRT, BOOK2_START + BOOK2_SECONDS, BOOK2_START, skip_star=True)),
         ("Audiobook", "sayonara_35m", book3_wav, "masked", parse_srt_clean(BOOK3_SRT, BOOK3_START + BOOK3_SECONDS, BOOK3_START, skip_star=True)),
+        ("YouTube", "yt_tedx_17m", YT1_VID, "masked", [c for c in parse_srt_clean(YT1_SRT) if "字幕" not in c[2] and "校正" not in c[2] and "翻訳" not in c[2]]),
+        ("YouTube", "yt_vlog_19m", YT2_VID, "fulltext", YT2_TXT.read_text(encoding="utf-8")),
+        ("YouTube", "yt_hololive_10m", YT3_VID, "fulltext", YT3_TXT.read_text(encoding="utf-8")),
+        ("YouTube", "yt_talkshow_15m", yt4_wav, "fulltext", YT4_TXT.read_text(encoding="utf-8")),
     ]
 
-    domains = ["Studio", "Anime", "Drama", "Audiobook"]
+    domains = ["Studio", "Anime", "Drama", "Audiobook", "YouTube"]
     out_dir = WORK / "runs"
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -451,7 +493,12 @@ def main():
             audio_s, asr_s = run_subthx(audio, model, args.device, out_srt, force=args.force)
             speeds[model][0] += audio_s
             speeds[model][1] += asr_s
-            ed, ch, ked, kch = eval_clipped(ref, tr_json) if kind == "clipped" else eval_masked(ref, tr_json)
+            if kind == "clipped":
+                ed, ch, ked, kch = eval_clipped(ref, tr_json)
+            elif kind == "fulltext":
+                ed, ch, ked, kch = eval_fulltext(ref, tr_json)
+            else:
+                ed, ch, ked, kch = eval_masked(ref, tr_json)
             dom_stats[model][dom][0] += ed
             dom_stats[model][dom][1] += ch
             dom_kana_stats[model][dom][0] += ked
@@ -462,15 +509,37 @@ def main():
             rtfx = audio_s / max(asr_s, 1e-6)
             print(f"  [{dom:<11}] {slug:<18}: CER {cer:5.2f}% | Kana {kcer:5.2f}% ({ed}/{ch} chars) | ASR {asr_s:5.2f}s ({rtfx:6.0f}x)")
 
+    # Evaluate YouTube auto-captions baseline on ALL 4 YouTube sources
+    yt1_ref_txt = "".join(t for _, _, t in [c for c in parse_srt_clean(YT1_SRT) if "字幕" not in c[2] and "校正" not in c[2] and "翻訳" not in c[2]])
+    yt_auto_sources = [
+        ("yt_tedx_17m", yt1_ref_txt, YT1_AUTO, None),
+        ("yt_vlog_19m", YT2_TXT.read_text(encoding="utf-8") if YT2_TXT.exists() else "", YT2_AUTO, None),
+        ("yt_hololive_10m", YT3_TXT.read_text(encoding="utf-8") if YT3_TXT.exists() else "", YT3_AUTO, None),
+        ("yt_talkshow_15m", YT4_TXT.read_text(encoding="utf-8") if YT4_TXT.exists() else "", YT4_AUTO, YT4_SECONDS),
+    ]
+    yt_auto_ed = yt_auto_ch = yt_auto_ked = yt_auto_kch = 0
+    yt_auto_items = {}
+    for slug, ref_str, auto_srt, max_s in yt_auto_sources:
+        if ref_str and auto_srt.exists():
+            ed, ch, ked, kch = eval_srt_vs_fulltext(ref_str, auto_srt, max_s)
+            yt_auto_ed += ed
+            yt_auto_ch += ch
+            yt_auto_ked += ked
+            yt_auto_kch += kch
+            yt_auto_items[slug] = ed / max(ch, 1) * 100.0
+    yt_auto_cer = yt_auto_ed / max(yt_auto_ch, 1) * 100.0 if yt_auto_ch else None
+    yt_auto_kcer = yt_auto_ked / max(yt_auto_kch, 1) * 100.0 if yt_auto_kch else None
+
     # Build Markdown report
     lines = [
         f"# Japanese ASR Benchmark ({args.device})",
         "",
-        f"Dataset (~5.8 hours across 4 domains, {len(items)} sources; official/book/human-checked ground truth):",
+        f"Dataset (~6.4 hours across 5 domains, {len(items)} sources; official/book/human-checked ground truth):",
         "- **Studio**: 297 JLPT Tango N1-N5 narrator sentences (~29 min)",
         "- **Anime**: 349 human-mined `subs2srs` anime clips (~30 min) + *Oroka na Tenshi* EP01 (24 min) + *Sousou no Frieren* EP23 (24 min) + *Majo to Yajuu* EP07 (24 min) + *Maboroshi* (first 40 min, Netflix CC)",
         "- **Drama (2 titles)**: *Kujaku no Dance* EP02 (45 min) + *Anata no Ban Desu* EP05 (45 min, TV CC)",
         "- **Audiobook (3 uncontaminated 2026 releases)**: *盤上の向日葵（上）* (35 min) + *死亡遊戯で飯を食う。4* (35 min) + *さようなら、私たちに優しくなかった、すべての人々* (35 min)",
+        "- **YouTube (4 genres, 61 min)**: *TEDxKobeSalon* `c5cEmBG5bb0` (17 min, volunteer JP CC) + *10円ゴミ屋敷内見 vlog* `VQLwZkh4OO8` (19 min, hand-verified verbatim GT) + *Hololive AZKi & Riona* `bA20RgnMyuk` (10 min, hand-verified verbatim GT) + *あのちゃん & 三宅香帆 talk show* `yr9cYwx6VmQ` (first 15 min, hand-verified verbatim GT)",
         "",
         "Cleaning: HTML/ASS tags, speaker/SFX/furigana parens, CC markers (`＜＞《》➡→←`), and music lines (`♪♫`) stripped; 4-line rolling CC deduplication; `～/〜/~ -> ー`; hypothesis masked to active subtitle intervals (±2 s) so OP/ED songs are excluded. **Kana CER** converts both reference and hypothesis to hiragana via `pykakasi` before edit distance (removes homophone/kanji-choice penalties).",
         "",
@@ -489,6 +558,8 @@ def main():
         ranked.append((avg, model, dcers, dkcers, kavg, rtfx))
     for avg, model, dcers, dkcers, kavg, rtfx in sorted(ranked):
         lines.append(f"| `{model}` | " + " | ".join(f"{c:.2f}%" for c in dcers) + f" | **{avg:.2f}%** | **{kavg:.2f}%** | {rtfx:.0f}x |")
+    if yt_auto_cer is not None:
+        lines.append(f"| `youtube-auto` *(all 4 YT)* | — | — | — | — | {yt_auto_cer:.2f}% | — | — | — |")
 
     lines += [
         "",
@@ -499,6 +570,8 @@ def main():
     ]
     for avg, model, dcers, dkcers, kavg, rtfx in sorted(ranked):
         lines.append(f"| `{model}` | " + " | ".join(f"{c:.2f}%" for c in dkcers) + f" | **{kavg:.2f}%** |")
+    if yt_auto_kcer is not None:
+        lines.append(f"| `youtube-auto` *(all 4 YT)* | — | — | — | — | {yt_auto_kcer:.2f}% | — |")
 
     slugs = [it[1] for it in items]
     lines += [
@@ -510,6 +583,8 @@ def main():
     ]
     for _, model, _, _, _, _ in sorted(ranked):
         lines.append(f"| `{model}` | " + " | ".join(f"{item_cers[model][s]:.2f}%" for s in slugs) + " |")
+    if yt_auto_items:
+        lines.append(f"| `youtube-auto` | " + " | ".join(f"{yt_auto_items[s]:.2f}%" if s in yt_auto_items else "—" for s in slugs) + " |")
 
     report = "\n".join(lines) + "\n"
     print("\n" + report)

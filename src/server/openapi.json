@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "subthx API",
-    "version": "0.1.1",
+    "version": "0.2.0",
     "description": "Audiobook subtitles: sync a recording with its book text, or transcribe speech. One worker keeps the models loaded and runs jobs in order; the API queues jobs and reports on them. Paths in requests are files on the machine running the server."
   },
   "tags": [

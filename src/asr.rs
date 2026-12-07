@@ -507,17 +507,83 @@ fn argmax(v: &[f32]) -> usize {
 const FRAME_SAMPLES: usize = 1280;
 
 fn is_opening_punct(s: &str) -> bool {
-    matches!(s.chars().next(), Some('(' | '[' | '{' | '«' | '„' | '“' | '‘' | '¿' | '¡'))
+    matches!(s.chars().next(), Some('(' | '[' | '{' | '«' | '„' | '“' | '‘' | '¿' | '¡' | '「' | '『' | '（' | '【' | '《' | '〈'))
+}
+
+/// Characters from scripts written without spaces between words (CJK, Kana, Thai, etc.).
+fn is_unspaced_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF66..=0xFF9F // Halfwidth Katakana
+            | 0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x20000..=0x2EBEF // CJK Extensions B..F
+    )
 }
 
 fn tokens_to_words(vocab: &[String], blank: usize, chunk: &Chunk, emissions: &[TokenEmission]) -> Vec<TimedWord> {
+    // First resolve `<0xXX>` SentencePiece byte-fallback sequences into valid UTF-8 pieces.
+    struct Piece {
+        text: String,
+        frame_start: i64,
+        frame_end: i64,
+    }
+    let mut pieces: Vec<Piece> = Vec::with_capacity(emissions.len());
+    let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut byte_start: i64 = 0;
+    let mut byte_end: i64 = 0;
+    let flush_bytes = |rb: &mut Vec<u8>, bs: i64, be: i64, out: &mut Vec<Piece>| {
+        if !rb.is_empty() {
+            out.push(Piece {
+                text: String::from_utf8_lossy(rb).into_owned(),
+                frame_start: bs,
+                frame_end: be,
+            });
+            rb.clear();
+        }
+    };
+    for em in emissions {
+        if em.id == blank || em.id >= vocab.len() {
+            continue;
+        }
+        let tok = &vocab[em.id];
+        if tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>') {
+            if let Ok(b) = u8::from_str_radix(&tok[3..5], 16) {
+                if raw_bytes.is_empty() {
+                    byte_start = em.frame_start;
+                }
+                byte_end = em.frame_end;
+                raw_bytes.push(b);
+                continue;
+            }
+        }
+        flush_bytes(&mut raw_bytes, byte_start, byte_end, &mut pieces);
+        if tok.starts_with('<') && tok.ends_with('>') {
+            continue;
+        }
+        pieces.push(Piece {
+            text: tok.clone(),
+            frame_start: em.frame_start,
+            frame_end: em.frame_end,
+        });
+    }
+    flush_bytes(&mut raw_bytes, byte_start, byte_end, &mut pieces);
+
     let mut words: Vec<TimedWord> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_start_frame: Option<i64> = None;
     let mut cur_end_frame: i64 = 0;
+    let mut cur_unspaced = false;
     let chunk_len = chunk.end.saturating_sub(chunk.start);
 
-    let flush = |cur_text: &mut String, cur_start_frame: &mut Option<i64>, cur_end_frame: i64, words: &mut Vec<TimedWord>| {
+    let flush = |cur_text: &mut String, cur_start_frame: &mut Option<i64>, cur_end_frame: i64, cur_unspaced: &mut bool, words: &mut Vec<TimedWord>| {
         let trimmed = crate::batch::py_strip(cur_text);
         if !trimmed.is_empty() {
             if let Some(st_frame) = *cur_start_frame {
@@ -538,40 +604,43 @@ fn tokens_to_words(vocab: &[String], blank: usize, chunk: &Chunk, emissions: &[T
         }
         cur_text.clear();
         *cur_start_frame = None;
+        *cur_unspaced = false;
     };
 
-    for em in emissions {
-        if em.id == blank || em.id >= vocab.len() {
-            continue;
-        }
-        let tok = &vocab[em.id];
-        if tok.starts_with('<') && tok.ends_with('>') {
-            continue;
-        }
+    for p in &pieces {
+        let tok = &p.text;
         let starts_with_space = tok.starts_with(' ');
         let raw_content = if starts_with_space { &tok[1..] } else { tok.as_str() };
         if raw_content.is_empty() {
-            flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut words);
+            flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut cur_unspaced, &mut words);
             continue;
         }
         let is_pure_punct = raw_content.chars().all(|c| !c.is_alphanumeric() && c != '_');
-        let starts_new_word = starts_with_space && (!is_pure_punct || is_opening_punct(raw_content));
+        let has_unspaced = raw_content.chars().any(is_unspaced_char);
+        let starts_new_word = if is_pure_punct {
+            starts_with_space && is_opening_punct(raw_content)
+        } else {
+            starts_with_space || has_unspaced || cur_unspaced
+        };
 
         if starts_new_word {
-            flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut words);
+            flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut cur_unspaced, &mut words);
             cur_text.push_str(raw_content);
-            cur_start_frame = Some(em.frame_start);
-            cur_end_frame = em.frame_end;
+            cur_start_frame = Some(p.frame_start);
+            cur_end_frame = p.frame_end;
+            cur_unspaced = has_unspaced;
         } else if cur_start_frame.is_none() {
             cur_text.push_str(raw_content);
-            cur_start_frame = Some(em.frame_start);
-            cur_end_frame = em.frame_end;
+            cur_start_frame = Some(p.frame_start);
+            cur_end_frame = p.frame_end;
+            cur_unspaced = has_unspaced;
         } else {
             cur_text.push_str(raw_content);
-            cur_end_frame = cur_end_frame.max(em.frame_end);
+            cur_end_frame = cur_end_frame.max(p.frame_end);
+            cur_unspaced |= has_unspaced;
         }
     }
-    flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut words);
+    flush(&mut cur_text, &mut cur_start_frame, cur_end_frame, &mut cur_unspaced, &mut words);
     words
 }
 
@@ -600,5 +669,20 @@ mod word_tests {
         assert_eq!(words[1].text, "(world)!");
         assert_eq!(words[1].start_sample, 1600 + 6 * FRAME_SAMPLES);
         assert_eq!(words[1].end_sample, 1600 + 12 * FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn splits_japanese_tokens_and_attaches_punct() {
+        let vocab: Vec<String> = ["<blk>", " 始", "まりました", "ね", "。"].iter().map(|s| s.to_string()).collect();
+        let chunk = Chunk { start: 0, end: 20 * FRAME_SAMPLES };
+        let em = vec![
+            TokenEmission { id: 1, frame_start: 0, frame_end: 2 },
+            TokenEmission { id: 2, frame_start: 2, frame_end: 5 },
+            TokenEmission { id: 3, frame_start: 5, frame_end: 6 },
+            TokenEmission { id: 4, frame_start: 6, frame_end: 7 },
+        ];
+        let words = tokens_to_words(&vocab, 0, &chunk, &em);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+        assert_eq!(texts, vec!["始", "まりました", "ね。"]);
     }
 }

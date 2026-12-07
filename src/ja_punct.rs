@@ -342,8 +342,14 @@ fn build_char_timeline(tokens: &[TimedWord]) -> Vec<CharPos> {
     chars
 }
 
-fn build_seg(chunk: Chunk, chars: &[CharPos], start_idx: usize, end_idx: usize, trailing_mark: Option<char>) -> Option<Seg> {
+fn build_seg(chunk: Chunk, chars: &[CharPos], mut start_idx: usize, end_idx: usize, trailing_mark: Option<char>) -> Option<Seg> {
     if start_idx > end_idx || end_idx >= chars.len() {
+        return None;
+    }
+    while start_idx <= end_idx && (is_comma(chars[start_idx].ch) || chars[start_idx].ch.is_whitespace()) {
+        start_idx += 1;
+    }
+    if start_idx > end_idx {
         return None;
     }
     let mut raw = String::with_capacity(end_idx - start_idx + 2);
