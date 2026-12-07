@@ -7,6 +7,7 @@ pub mod epub;
 pub mod ffmpeg;
 pub mod fixture;
 pub mod html;
+pub mod ja_punct;
 pub mod kitsune;
 pub mod lang;
 pub mod lev;

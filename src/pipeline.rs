@@ -361,6 +361,7 @@ enum Vad {
 pub struct Engine {
     vad: Vad,
     asr: Asr,
+    ja_punct: Option<crate::ja_punct::JaPunct>,
     /// what the model speaks: picks the audio track of a multi-track file
     languages: &'static [&'static str],
     /// the language of the next transcription, when set (see `set_language`)
@@ -451,9 +452,19 @@ impl Engine {
                 Asr::Whisper(m)
             }
         };
+        let ja_punct = if !breaks_lines(&cfg.asr)
+            && model_info(&cfg.asr).languages == ["ja"]
+            && std::env::var("SUBTHX_PUNCT").as_deref() != Ok("0")
+            && crate::ja_punct::JaPunct::exists(&cfg.models)
+        {
+            Some(crate::ja_punct::JaPunct::load(&cfg.models, cfg.device)?)
+        } else {
+            None
+        };
         Ok(Engine {
             vad,
             asr,
+            ja_punct,
             languages: model_info(&cfg.asr).languages,
             language: None,
             batch_size: cfg.batch_size.inspect(|n| eprintln!("batch size {n} (chosen)")).unwrap_or_else(|| {
@@ -549,11 +560,21 @@ impl Engine {
                         .into_iter()
                         .flat_map(|words| words.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
                         .collect()
+                } else if let Some(punct) = &mut self.ja_punct {
+                    let per_chunk = m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?;
+                    punct.split_chunks(&chunks, &per_chunk)?
                 } else {
                     with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?)
                 }
             }
-            Asr::Kitsune(m) => with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?),
+            Asr::Kitsune(m) => {
+                if let Some(punct) = &mut self.ja_punct {
+                    let per_chunk = m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?;
+                    punct.split_chunks(&chunks, &per_chunk)?
+                } else {
+                    with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?)
+                }
+            }
             // an encoder-decoder: windows of 30 s, far heavier per item
             Asr::Whisper(m) => m
                 .transcribe_with(&wav, &chunks, whisper_batch(self.batch_size, self.device), &mut on_batch)?
