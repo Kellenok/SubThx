@@ -635,10 +635,10 @@ local function extract_next_chunk()
 
     state.busy = true
     local gen = state.gen
-    -- For local files, streams where dump-cache already failed, or EDL/YouTube streams,
-    -- extract directly via fast ffmpeg seek.
-    local stream_fn = mp.get_property("stream-open-filename") or ""
-    if is_local_file(path) or state.dump_cache_failed or stream_fn:match("^edl://") then
+    -- For local files or streams where dump-cache already failed, extract directly via ffmpeg.
+    -- Always try dump-cache first on network streams (including YouTube edl:// VOD & Live HLS)
+    -- so we read the exact buffered packets from mpv's RAM cache with zero live-edge drift.
+    if is_local_file(path) or state.dump_cache_failed then
         fallback_ffmpeg_extract(t0, t1, gen)
         return
     end
