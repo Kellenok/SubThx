@@ -98,7 +98,7 @@ impl Fbank {
                     buf[WIN..].fill(0.0);
                     fft.process_with_scratch(buf, spec, scratch).unwrap();
                     for (p, c) in power.iter_mut().zip(spec.iter()) {
-                        let a = c.re.hypot(c.im);
+                        let a = ((c.re as f64) * (c.re as f64) + (c.im as f64) * (c.im as f64)).sqrt() as f32;
                         *p = a * a;
                     }
                     for (b, (first, w)) in self.banks.iter().enumerate() {

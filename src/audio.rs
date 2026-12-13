@@ -359,28 +359,77 @@ impl Resampler {
     /// Output samples `out_start..out_start+out.len()` given input `x` that
     /// starts at absolute input index `x_start` (missing samples are zero).
     pub fn process(&self, x: &[f32], x_start: usize, out_start: usize, out: &mut [i16]) {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2() {
+            // SAFETY: the CPU supports AVX2 and FMA (checked above)
+            return unsafe { self.process_avx2(x, x_start, out_start, out) };
+        }
+        self.process_impl(x, x_start, out_start, out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn process_avx2(&self, x: &[f32], x_start: usize, out_start: usize, out: &mut [i16]) {
+        self.process_impl(x, x_start, out_start, out)
+    }
+
+    /// Four outputs at a time where their taps lie inside `x`: each one is
+    /// summed in the same order as alone ([`dot_lanes`]), but the four sums
+    /// are independent, so the FMAs overlap instead of waiting on each other.
+    #[inline(always)]
+    fn process_impl(&self, x: &[f32], x_start: usize, out_start: usize, out: &mut [i16]) {
         let taps = 2 * self.half;
-        for (o, y) in out.iter_mut().enumerate() {
-            let j = out_start + o;
-            let pos = j * self.num;
-            let base = pos / self.den;
-            let ph = pos % self.den;
-            let h = &self.table[ph * taps..(ph + 1) * taps];
-            let first = base as isize - self.half as isize + 1 - x_start as isize;
-            let mut acc = 0f32;
-            if first >= 0 && first as usize + taps <= x.len() {
-                acc = dot(&x[first as usize..first as usize + taps], h);
+        let (step_base, step_ph) = (self.num / self.den, self.num % self.den);
+        let pos0 = out_start * self.num;
+        let mut base = pos0 / self.den;
+        let mut ph = pos0 % self.den;
+        let lead = self.half as isize - 1 + x_start as isize;
+        let mut next = || {
+            let r = (base as isize - lead, ph);
+            base += step_base;
+            ph += step_ph;
+            if ph >= self.den {
+                ph -= self.den;
+                base += 1;
+            }
+            r
+        };
+        let row = |ph: usize| &self.table[ph * taps..(ph + 1) * taps];
+        let inside = |first: isize| first >= 0 && first as usize + taps <= x.len();
+        let one = |first: isize, h: &[f32]| -> f32 {
+            if inside(first) {
+                dot_lanes(&x[first as usize..first as usize + taps], h)
             } else {
-                for k in 0..taps {
+                let mut acc = 0f32;
+                for (k, &hk) in h.iter().enumerate() {
                     let i = first + k as isize;
                     if i >= 0 && (i as usize) < x.len() {
-                        acc += x[i as usize] * h[k];
+                        acc += x[i as usize] * hk;
                     }
                 }
+                acc
             }
-            *y = quantize(acc);
+        };
+        for group in out.chunks_mut(4) {
+            let q: [(isize, usize); 4] = std::array::from_fn(|k| if k < group.len() { next() } else { (-1, 0) });
+            if group.len() == 4 && inside(q[0].0) && inside(q[3].0) {
+                let s = dot_lanes4(q.map(|(f, _)| &x[f as usize..f as usize + taps]), q.map(|(_, p)| row(p)));
+                for (y, v) in group.iter_mut().zip(s) {
+                    *y = quantize(v);
+                }
+            } else {
+                for (y, &(f, p)) in group.iter_mut().zip(&q) {
+                    *y = quantize(one(f, row(p)));
+                }
+            }
         }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn has_avx2() -> bool {
+    static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVX2.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma"))
 }
 
 /// Dot product with 8 independent partial sums so it vectorises.
@@ -401,23 +450,47 @@ fn dot_lanes(a: &[f32], b: &[f32]) -> f32 {
     s
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
-    dot_lanes(a, b)
+/// Four [`dot_lanes`] at once (slices of one length), each bit for bit the
+/// same as alone: lane `l` of sum `q` adds the same products in the same order.
+#[inline(always)]
+fn dot_lanes4(a: [&[f32]; 4], b: [&[f32]; 4]) -> [f32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        // SAFETY: the CPU supports AVX2 and FMA (checked above)
+        return unsafe { dot4_avx2(a, b) };
+    }
+    [0, 1, 2, 3].map(|q| dot_lanes(a[q], b[q]))
 }
 
-#[inline]
-fn dot(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(target_arch = "x86_64")]
-    {
-        static AVX2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *AVX2.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")) {
-            // SAFETY: the CPU supports AVX2 and FMA (checked above)
-            return unsafe { dot_avx2(a, b) };
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot4_avx2(a: [&[f32]; 4], b: [&[f32]; 4]) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let n = a[0].len();
+    assert!(a.iter().chain(&b).all(|v| v.len() == n));
+    let full = n / 8 * 8;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut i = 0;
+    while i < full {
+        for q in 0..4 {
+            // SAFETY: i + 8 <= full <= n, every slice is n long
+            let (x, y) = unsafe { (_mm256_loadu_ps(a[q].as_ptr().add(i)), _mm256_loadu_ps(b[q].as_ptr().add(i))) };
+            acc[q] = _mm256_fmadd_ps(x, y, acc[q]);
         }
+        i += 8;
     }
-    dot_lanes(a, b)
+    let mut out = [0f32; 4];
+    for q in 0..4 {
+        let mut c = [0f32; 8];
+        // SAFETY: c holds 8 floats
+        unsafe { _mm256_storeu_ps(c.as_mut_ptr(), acc[q]) };
+        let mut s = (c[0] + c[4]) + (c[1] + c[5]) + (c[2] + c[6]) + (c[3] + c[7]);
+        for k in full..n {
+            s += a[q][k] * b[q][k];
+        }
+        out[q] = s;
+    }
+    out
 }
 
 /// Everything else symphonia reads: FLAC, WAV, AIFF, CAF, Ogg Vorbis, ALAC,

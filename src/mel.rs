@@ -16,6 +16,9 @@ const PREEMPH: f32 = 0.97;
 pub struct NemoMel {
     /// [257][n_mels], from onnx_asr fbanks.npz
     fbank: Vec<f32>,
+    /// per FFT bin: the mel bins with a non-zero weight (lo..hi); a bin feeds
+    /// two or three mels, so the other weights are skipped (bit-identical)
+    nonzero: Vec<(usize, usize)>,
     n_mels: usize,
     /// np.hanning(400) zero-padded to 512, centered
     window: Vec<f64>,
@@ -34,8 +37,19 @@ impl NemoMel {
             window[off + n] = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / (WIN - 1) as f64).cos();
         }
         let fft = RealFftPlanner::<f64>::new().plan_fft_forward(N_FFT);
+        let m = shape[1];
+        let nonzero = (0..N_FFT / 2 + 1)
+            .map(|k| {
+                let row = &fbank[k * m..(k + 1) * m];
+                match row.iter().position(|&b| b != 0.0) {
+                    Some(lo) => (lo, row.iter().rposition(|&b| b != 0.0).unwrap() + 1),
+                    None => (0, 0),
+                }
+            })
+            .collect();
         Ok(NemoMel {
             fbank,
+            nonzero,
             n_mels: shape[1],
             window,
             fft,
@@ -59,6 +73,28 @@ impl NemoMel {
             .zip(wavs.par_iter())
             .for_each(|(dst, w)| self.one(w, max_len, t, dst));
         (out, lens, t)
+    }
+
+    /// Batch features `[B, T, n_mels]` and boolean frame mask `[B, T]` (for Cohere ASR v2).
+    pub fn batch_bt(&self, wavs: &[&[f32]], pad_to: usize) -> (Vec<f32>, Vec<bool>, usize) {
+        let (bmt, lens, t) = self.batch(wavs, pad_to);
+        let b = wavs.len();
+        let m = self.n_mels;
+        let mut bt = vec![0f32; b * t * m];
+        let mut mask = vec![false; b * t];
+        bt.par_chunks_mut(t * m)
+            .zip(mask.par_chunks_mut(t))
+            .enumerate()
+            .for_each(|(bi, (dst, mrow))| {
+                let valid = (lens[bi].max(0) as usize).min(t);
+                for f in 0..valid {
+                    mrow[f] = true;
+                    for k in 0..m {
+                        dst[f * m + k] = bmt[bi * m * t + k * t + f];
+                    }
+                }
+            });
+        (bt, mask, t)
     }
 
     fn one(&self, w: &[f32], max_len: usize, t: usize, dst: &mut [f32]) {
@@ -92,8 +128,9 @@ impl NemoMel {
                 if p == 0.0 {
                     continue;
                 }
-                let fb = &self.fbank[k * m..(k + 1) * m];
-                for (r, &b) in row.iter_mut().zip(fb) {
+                let (lo, hi) = self.nonzero[k];
+                let fb = &self.fbank[k * m + lo..k * m + hi];
+                for (r, &b) in row[lo..hi].iter_mut().zip(fb) {
                     *r += p * b;
                 }
             }
