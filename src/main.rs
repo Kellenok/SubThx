@@ -134,7 +134,7 @@ fn prepare_output(path: &Path, overwrite: bool) -> Result<bool, String> {
     Ok(ok)
 }
 
-fn transcribe_audio(a: &Args, engine: &mut Option<Engine>, audio: &Path, word_timestamps: bool) -> Result<Transcribed, String> {
+fn transcribe_audio(a: &Args, engine: &mut Option<Engine>, audio: &Path, word_timestamps: bool, punct: bool) -> Result<Transcribed, String> {
     if let Some(cache) = &a.cache_dir {
         return service::from_subplz_cache(cache, audio, &a.cache_model);
     }
@@ -145,6 +145,7 @@ fn transcribe_audio(a: &Args, engine: &mut Option<Engine>, audio: &Path, word_ti
     }
     let e = engine.as_mut().unwrap();
     e.set_word_timestamps(word_timestamps);
+    e.set_punct(punct);
     let language = a
         .language
         .clone()
@@ -246,7 +247,7 @@ fn run_gen(a: &Args, fmt: Format, job: &Job, engine: &mut Option<Engine>) -> Res
         return Ok(());
     }
     eprintln!("{}", audio.display());
-    let tr = transcribe_audio(a, engine, audio, a.word_timestamps)?;
+    let tr = transcribe_audio(a, engine, audio, a.word_timestamps, true)?;
     dump_transcripts(a, &out, &tr)?;
     let shift = !subthx::pipeline::breaks_lines(&a.model.asr) && !a.word_timestamps;
     let segs = service::gen(&tr, shift);
@@ -266,7 +267,7 @@ fn run_sync(a: &Args, fmt: Format, job: &Job, engine: &mut Option<Engine>) -> Re
     let mut trs = Vec::new();
     for (audio, out) in job.audios.iter().zip(&outs) {
         eprintln!("{}", audio.display());
-        let tr = transcribe_audio(a, engine, audio, false)?;
+        let tr = transcribe_audio(a, engine, audio, false, false)?;
         dump_transcripts(a, out, &tr)?;
         trs.push(tr);
     }

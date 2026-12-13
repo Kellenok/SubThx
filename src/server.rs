@@ -260,7 +260,7 @@ enum Msg {
     Unload(oneshot::Sender<()>),
 }
 
-type CacheKey = (PathBuf, u64, Option<SystemTime>, String, String, String, String, bool);
+type CacheKey = (PathBuf, u64, Option<SystemTime>, String, String, String, String, bool, bool);
 
 struct Worker {
     cfg: Config,
@@ -369,10 +369,10 @@ impl Worker {
         }
     }
 
-    fn cache_key(&self, audio: &Path, language: &str, word_timestamps: bool) -> Option<CacheKey> {
+    fn cache_key(&self, audio: &Path, language: &str, word_timestamps: bool, punct: bool) -> Option<CacheKey> {
         let p = std::fs::canonicalize(audio).ok()?;
         let md = std::fs::metadata(&p).ok()?;
-        Some((p, md.len(), md.modified().ok(), self.cfg.asr.to_string(), self.cfg.vad.to_string(), self.cfg.device.to_string(), language.into(), word_timestamps))
+        Some((p, md.len(), md.modified().ok(), self.cfg.asr.to_string(), self.cfg.vad.to_string(), self.cfg.device.to_string(), language.into(), word_timestamps, punct))
     }
 
     fn transcribe(&mut self, job: &Job, i: usize, audio: &Path, st: &mut Stages) -> Result<Transcribed, String> {
@@ -382,7 +382,8 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| crate::pipeline::model_info(&self.cfg.asr).languages[0].to_string());
         let word_ts = job.req.word_timestamps && job.req.mode == Mode::Gen;
-        let key = self.cache_key(audio, &language, word_ts);
+        let use_punct = job.req.mode == Mode::Gen && !word_ts;
+        let key = self.cache_key(audio, &language, word_ts, use_punct);
         if let Some(k) = &key {
             if let Some(pos) = self.cache.iter().position(|(c, _)| c == k) {
                 let hit = self.cache.remove(pos);
@@ -417,6 +418,7 @@ impl Worker {
             Ok(())
         };
         self.engine.as_mut().unwrap().set_word_timestamps(word_ts);
+        self.engine.as_mut().unwrap().set_punct(use_punct);
         let tr = service::transcribe(self.engine.as_mut().unwrap(), audio, &language, &mut progress)?;
         if let Some(tm) = &tr.timings {
             st.decode += tm.decode;

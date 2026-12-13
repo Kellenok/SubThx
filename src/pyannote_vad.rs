@@ -58,7 +58,7 @@ impl PyannoteVad {
                 (8, 64)
             }
         } else {
-            (16, 32)
+            (4, 32)
         };
 
         Ok(PyannoteVad {

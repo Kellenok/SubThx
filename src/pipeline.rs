@@ -383,6 +383,8 @@ pub struct Engine {
     vad: Vad,
     asr: Asr,
     ja_punct: Option<crate::ja_punct::JaPunct>,
+    /// models dir to lazily load `ja-punct` on first `gen` call (skipped for `sync`)
+    ja_punct_dir: Option<PathBuf>,
     /// what the model speaks: picks the audio track of a multi-track file
     languages: &'static [&'static str],
     /// the language of the next transcription, when set (see `set_language`)
@@ -391,6 +393,8 @@ pub struct Engine {
     device: Device,
     /// generate word-level timestamps (one cue per word)
     pub word_timestamps: bool,
+    /// apply `ja-punct` sentence splitting (enabled for `gen`, disabled for `sync`)
+    pub punct: bool,
     /// seconds spent loading the models
     pub load_seconds: f64,
 }
@@ -477,19 +481,20 @@ impl Engine {
                 Asr::Cohere(crate::cohere::Cohere::load(&cfg.models.join(format!("cohere-{name}")), &cfg.models, cfg.device, lang)?)
             }
         };
-        let ja_punct = if !breaks_lines(&cfg.asr)
+        let ja_punct_dir = if !breaks_lines(&cfg.asr)
             && model_info(&cfg.asr).languages == ["ja"]
             && std::env::var("SUBTHX_PUNCT").as_deref() != Ok("0")
             && crate::ja_punct::JaPunct::exists(&cfg.models)
         {
-            Some(crate::ja_punct::JaPunct::load(&cfg.models, cfg.device)?)
+            Some(cfg.models.clone())
         } else {
             None
         };
         Ok(Engine {
             vad,
             asr,
-            ja_punct,
+            ja_punct: None,
+            ja_punct_dir,
             languages: model_info(&cfg.asr).languages,
             language: None,
             batch_size: cfg.batch_size.inspect(|n| eprintln!("batch size {n} (chosen)")).unwrap_or_else(|| {
@@ -511,6 +516,7 @@ impl Engine {
             }),
             device: cfg.device,
             word_timestamps: false,
+            punct: true,
             load_seconds: t.elapsed().as_secs_f64(),
         })
     }
@@ -535,6 +541,21 @@ impl Engine {
         }
     }
 
+    /// Enable or disable `ja-punct` sentence splitting (disabled for `sync` where book/subtitle text supplies punctuation).
+    pub fn set_punct(&mut self, on: bool) {
+        self.punct = on;
+    }
+
+    /// Lazily load `ja-punct` on first `gen` call when enabled.
+    fn ensure_ja_punct(&mut self) -> Result<(), String> {
+        if self.punct && !self.word_timestamps && self.ja_punct.is_none() {
+            if let Some(dir) = self.ja_punct_dir.take() {
+                self.ja_punct = Some(crate::ja_punct::JaPunct::load(&dir, self.device)?);
+            }
+        }
+        Ok(())
+    }
+
     /// Transcribe one audio file and split the cues into `chapters` (the
     /// whole file when empty). Cue times are relative to their chapter.
     pub fn transcribe(&mut self, audio: &Path, chapters: &[Span]) -> Result<(Vec<Transcript>, Timings), String> {
@@ -551,9 +572,11 @@ impl Engine {
         if chunks.is_empty() {
             return Ok(Vec::new());
         }
+        self.ensure_ja_punct()?;
         let with_chunks = |texts: Vec<String>| -> Vec<(usize, usize, String)> {
             chunks.iter().zip(texts).map(|(c, t)| (c.start, c.end, t)).collect()
         };
+        let use_punct = self.punct && self.ja_punct.is_some();
         match &mut self.asr {
             Asr::Parakeet(m) => {
                 if self.word_timestamps {
@@ -562,9 +585,9 @@ impl Engine {
                         .into_iter()
                         .flat_map(|words| words.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
                         .collect())
-                } else if let Some(punct) = &mut self.ja_punct {
+                } else if use_punct {
                     let per_chunk = m.transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?;
-                    punct.split_chunks(chunks, &per_chunk)
+                    self.ja_punct.as_mut().unwrap().split_chunks(chunks, &per_chunk)
                 } else {
                     Ok(with_chunks(m.transcribe_with(wav, chunks, self.batch_size, on_batch)?))
                 }
@@ -576,9 +599,9 @@ impl Engine {
                         .into_iter()
                         .flat_map(|toks| toks.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
                         .collect())
-                } else if let Some(punct) = &mut self.ja_punct {
+                } else if use_punct {
                     let per_chunk = m.transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?;
-                    punct.split_chunks(chunks, &per_chunk)
+                    self.ja_punct.as_mut().unwrap().split_chunks(chunks, &per_chunk)
                 } else {
                     Ok(with_chunks(m.transcribe_with(wav, chunks, self.batch_size, on_batch)?))
                 }

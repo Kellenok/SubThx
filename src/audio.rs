@@ -270,6 +270,33 @@ impl Sink {
         Ok(())
     }
 
+    /// Switch directly to a temporary spill file when `expected_len` exceeds
+    /// the in-memory limit, avoiding a huge upfront RAM allocation and avoiding
+    /// pre-extending the file (which triggers Windows NTFS VDL zero-fill locks
+    /// on random writes). Chronological waves then extend the file naturally.
+    pub fn prepare_stream(&self, expected_len: usize) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        if expected_len <= g.limit {
+            Sink::grow(&mut g, expected_len)?;
+        } else if g.file.is_none() {
+            match spill_file() {
+                Ok(f) => {
+                    if !g.mem.is_empty() {
+                        write_i16_at(&f, 0, &g.mem).map_err(io)?;
+                        g.mem = Vec::new();
+                    }
+                    g.file = Some(std::sync::Arc::new(f));
+                }
+                Err(_) => {
+                    // no room for a temp file: fall back to memory
+                    g.limit = usize::MAX;
+                    Sink::grow(&mut g, expected_len)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// silence up to `n` samples (nothing when it is longer already)
     pub fn resize(&self, n: usize) -> Result<(), String> {
         Sink::grow(&mut self.inner.lock().unwrap(), n)
@@ -289,20 +316,26 @@ impl Sink {
     }
 
     pub fn write_at(&self, pos: usize, data: &[i16]) -> Result<(), String> {
+        let end = pos + data.len();
         let file = {
             let mut g = self.inner.lock().unwrap();
-            Sink::grow(&mut g, pos + data.len())?;
-            match &g.file {
-                Some(f) => Some(f.clone()),
-                None => {
-                    g.mem[pos..pos + data.len()].copy_from_slice(data);
+            if let Some(f) = g.file.clone() {
+                if end > g.len {
+                    g.len = end;
+                }
+                Some(f)
+            } else {
+                Sink::grow(&mut g, end)?;
+                if let Some(f) = g.file.clone() {
+                    Some(f)
+                } else {
+                    g.mem[pos..end].copy_from_slice(data);
                     None
                 }
             }
         };
         if let Some(f) = file {
-            let bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
-            write_at(&f, pos as u64 * 2, &bytes).map_err(io)?;
+            write_i16_at(&f, pos as u64 * 2, data).map_err(io)?;
         }
         Ok(())
     }
@@ -1169,6 +1202,21 @@ fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
     }
 }
 
+/// Write `data` as little-endian `i16` bytes at `off` without intermediate allocation on LE hosts.
+fn write_i16_at(f: &std::fs::File, off: u64, data: &[i16]) -> std::io::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i16` has no padding bytes and target is little-endian.
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2) };
+        write_at(f, off, bytes)
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
+        write_at(f, off, &bytes)
+    }
+}
+
 /// Write all of `buf` at `off`.
 fn write_at(f: &std::fs::File, off: u64, buf: &[u8]) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -1226,7 +1274,7 @@ fn decode_mp4_aac_into(path: &Path, out: &Sink) -> Result<(), String> {
         .with_sample_rate(info.sample_rate)
         .with_extra_data(info.asc.clone().into_boxed_slice());
 
-    out.resize(out_len)?;
+    out.prepare_stream(out_len)?;
     let chunks: Vec<(usize, usize)> = {
         let mut v = Vec::new();
         let mut p0 = 0;
@@ -1240,14 +1288,17 @@ fn decode_mp4_aac_into(path: &Path, out: &Sink) -> Result<(), String> {
         v
     };
 
-    // Process waves in chronological order so `out.set_ready` advances smoothly
-    // while keeping all CPU cores busy inside each wave.
+    // Process waves in chronological order: decode each wave in parallel on all
+    // pool threads, then flush the wave's buffers sequentially at exact EOF so
+    // Windows NTFS never stalls on out-of-order VDL zero-fills.
     let wave = rayon::current_num_threads().max(4);
     for grp in chunks.chunks(wave) {
         if out.is_cancelled() {
             return Err("cancelled".into());
         }
-        grp.par_iter().try_for_each(|&(p0, len)| -> Result<(), String> {
+        let decoded: Vec<(usize, Vec<i16>)> = grp
+            .par_iter()
+            .map(|&(p0, len)| -> Result<(usize, Vec<i16>), String> {
         let mut dst = vec![0i16; len];
         let p1 = (p0 + chunk_packets).min(n_packets);
         let d0 = p0.saturating_sub(pre);
@@ -1305,8 +1356,12 @@ fn decode_mp4_aac_into(path: &Path, out: &Sink) -> Result<(), String> {
             rs.process(&mono[((-x_start) as usize).min(mono.len())..], 0, o0, &mut dst);
         }
         RESAMPLE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
-        out.write_at(o0, &dst)
-    })?;
+        Ok((o0, dst))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        for (o0, dst) in decoded {
+            out.write_at(o0, &dst)?;
+        }
         let last = grp.last().unwrap();
         out.set_ready(out_pos(last.0) + last.1);
     }
