@@ -60,12 +60,12 @@ BOOK1_START = 0
 BOOK1_SECONDS = 35 * 60
 
 BOOK2_M4B = Path(r"E:\audiobooks\[4巻] 死亡遊戯で飯を食う。4_ (KADOKAWA) [B0GV2RV6YT].m4b")
-BOOK2_SRT = Path(r"E:\audiobooks\[4巻] 死亡遊戯で飯を食う。4_ (KADOKAWA) [B0GV2RV6YT].srt")
+BOOK2_SRT = Path(r"E:\audiobooks\[4巻] 死亡遊戯で飯を食う。4_ (KADOKAWA) [B0GV2RV6YT].ja.srt")
 BOOK2_START = 160  # starts at matched chapter "0．クラウディビーチ──第八日" (155.4s)
 BOOK2_SECONDS = 35 * 60
 
 BOOK3_M4B = Path(r"E:\audiobooks\さようなら、私たちに優しくなかった、すべての人々　ガガガ文庫_ (小学館) [B0HN5R459R].m4b")
-BOOK3_SRT = Path(r"E:\audiobooks\さようなら、私たちに優しくなかった、すべての人々　ガガガ文庫_ (小学館) [B0HN5R459R].srt")
+BOOK3_SRT = Path(r"E:\audiobooks\さようなら、私たちに優しくなかった、すべての人々　ガガガ文庫_ (小学館) [B0HN5R459R].ja.srt")
 BOOK3_START = 0
 BOOK3_SECONDS = 35 * 60
 
@@ -90,6 +90,8 @@ DEFAULT_MODELS = [
     "kitsune-p0.3b",
     "parakeet-ja",
     "haas-ja-v1.0",
+    "cohere-2.0-nano",
+    "cohere-2.0",
     "whisper-ja-anime-v0.3",
     "whisper-ja-760m",
     "whisper-large-v3-turbo",
