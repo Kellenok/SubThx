@@ -532,7 +532,10 @@ mod mp4 {
         }
         if let Some(t) = sound.into_iter().next() {
             let (channels, sample_rate, asc) = t.mp4a.clone().ok_or("audio track is not AAC (mp4a/esds)")?;
-            let packets = samples(&t).into_iter().map(|(o, s, _)| (o, s)).collect();
+            let packets: Vec<(u64, u32)> = samples(&t).into_iter().map(|(o, s, _)| (o, s)).collect();
+            if packets.is_empty() {
+                return Err("no packets in sample table (fragmented MP4)".into());
+            }
             let skip = if t.timescale > 0 { (t.skip as u128 * sample_rate as u128 / t.timescale as u128) as usize } else { 0 };
             return Ok(super::Mp4Audio {
                 channels,

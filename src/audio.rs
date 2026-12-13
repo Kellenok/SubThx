@@ -826,12 +826,15 @@ pub fn decode_pcm_for(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
         None
     };
     let first_err = match fast {
-        Some(Ok(v)) => return Ok(v),
+        Some(Ok(v)) if !v.is_empty() => return Ok(v),
+        Some(Ok(_)) => "fast decoder returned no audio".into(),
         Some(Err(e)) => e,
         None => String::new(),
     };
     let err = match if avi { Err("AVI needs ffmpeg".to_string()) } else { decode_any(path, langs) } {
-        Ok(v) => return Ok(v),
+        Ok(v) if !v.is_empty() => return Ok(v),
+        Ok(_) if first_err.is_empty() => "decoder returned no audio".into(),
+        Ok(_) => format!("{first_err}; decoder returned no audio"),
         Err(e) if first_err.is_empty() => e,
         Err(e) => format!("{first_err}; {e}"),
     };
@@ -890,6 +893,9 @@ fn decode_mp4_aac(path: &Path) -> Result<Pcm, String> {
     // the packets are read as they are needed: a book is hundreds of MB
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let n_packets = info.packets.len();
+    if n_packets == 0 {
+        return Err("mp4: no audio packets".into());
+    }
     // the edit list's priming is cut like ffmpeg does; input index i is
     // decoded sample i + skip
     let skip = info.skip.min(n_packets * AAC_FRAME);
