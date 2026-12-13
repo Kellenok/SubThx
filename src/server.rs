@@ -617,6 +617,10 @@ async fn cover(State(app): State<Shared>, Query(q): Query<CoverQuery>) -> ApiRes
     Ok(([(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "max-age=3600".to_string())], bytes).into_response())
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct PlanRequest {
     /// files and folders, e.g. what was dropped on a window
@@ -624,6 +628,9 @@ struct PlanRequest {
     /// the subtitle language (ISO 639-1); default: the loaded model's first
     #[serde(default)]
     language: Option<String>,
+    /// descend into subfolders (pairing files within each subfolder); default: true
+    #[serde(default = "default_true")]
+    recursive: bool,
 }
 
 #[derive(Serialize)]
@@ -655,7 +662,11 @@ async fn plan(State(app): State<Shared>, Json(req): Json<PlanRequest>) -> ApiRes
         app.check_allowed(p)?;
     }
     // probing videos for subtitle tracks reads files: off the async runtime
-    let (jobs, warnings) = tokio::task::spawn_blocking(move || plan_paths(&paths, &lang)).await.map_err(|e| bad(e.to_string()))?.map_err(bad)?;
+    let recursive = req.recursive;
+    let (jobs, warnings) = tokio::task::spawn_blocking(move || plan_paths(&paths, &lang, recursive))
+        .await
+        .map_err(|e| bad(e.to_string()))?
+        .map_err(bad)?;
     let out: Vec<PlannedJob> = jobs
         .into_iter()
         .map(|j| PlannedJob {
@@ -669,22 +680,28 @@ async fn plan(State(app): State<Shared>, Json(req): Json<PlanRequest>) -> ApiRes
     Ok(Json(serde_json::json!({ "jobs": out, "warnings": warnings })))
 }
 
-fn plan_paths(paths: &[PathBuf], lang: &str) -> Result<(Vec<service::Job>, Vec<String>), String> {
+fn plan_paths(paths: &[PathBuf], lang: &str, recursive: bool) -> Result<(Vec<service::Job>, Vec<String>), String> {
     let choose = service::Choose::new(lang);
     let mut jobs = Vec::new();
     let mut warnings = Vec::new();
     let (mut audios, mut texts, mut other) = (vec![], vec![], vec![]);
     for p in paths {
         if p.is_dir() {
-            let mut warn = |w: String| warnings.push(w);
-            let mut js = service::dir_jobs(p, true, &choose, &mut warn)?;
-            if js.is_empty() {
-                js = service::dir_jobs(p, false, &choose, &mut |_| {})?;
-                if !js.is_empty() {
-                    warnings.pop();
+            let dirs = service::collect_dirs(p, recursive)?;
+            for d in &dirs {
+                if recursive && !service::dir_has_audio(d) {
+                    continue;
                 }
+                let mut warn = |w: String| warnings.push(w);
+                let mut js = service::dir_jobs(d, true, &choose, &mut warn)?;
+                if js.is_empty() {
+                    js = service::dir_jobs(d, false, &choose, &mut |_| {})?;
+                    if !js.is_empty() {
+                        warnings.pop();
+                    }
+                }
+                jobs.extend(js);
             }
-            jobs.extend(js);
         } else if service::is_audio(p) {
             audios.push(p.clone());
         } else if crate::textsrc::is_text(p) {

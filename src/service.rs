@@ -264,6 +264,87 @@ pub fn pair_subtitles(audios: Vec<PathBuf>, mut subs: Vec<PathBuf>, embedded: Op
         .collect()
 }
 
+/// Collect `root` and, when `recursive` is true, all nested subdirectories in
+/// natural sort order. Does not follow symlinks (avoids cycles) and skips
+/// dot-prefixed hidden directories (e.g. `.git`).
+pub fn collect_dirs(root: &Path, recursive: bool) -> Result<Vec<PathBuf>, String> {
+    if !recursive {
+        return Ok(vec![root.to_path_buf()]);
+    }
+    let mut out = Vec::new();
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+        out.push(dir.to_path_buf());
+        let mut subdirs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?
+            .filter_map(|e| {
+                let e = e.ok()?;
+                // file_type() does not follow symlinks
+                if !e.file_type().ok()?.is_dir() {
+                    return None;
+                }
+                let name = e.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    return None;
+                }
+                Some(e.path())
+            })
+            .collect();
+        subdirs.sort_by_key(|p| natural_key(p));
+        for sd in subdirs {
+            walk(&sd, out)?;
+        }
+        Ok(())
+    }
+    walk(root, &mut out)?;
+    Ok(out)
+}
+
+/// True if `dir` directly contains at least one audio/video file.
+pub fn dir_has_audio(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|it| it.filter_map(|e| e.ok().map(|e| e.path())).any(|p| p.is_file() && is_audio(&p)))
+        .unwrap_or(false)
+}
+
+/// True if `dir` directly contains at least one non-hidden subdirectory.
+pub fn dir_has_subdirs(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|it| {
+            it.filter_map(|e| e.ok()).any(|e| {
+                e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                    && !e.file_name().to_string_lossy().starts_with('.')
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Like [`dir_jobs`], optionally recursing into subdirectories while still
+/// pairing audio and text/subtitles strictly within each individual folder.
+/// Container folders with no audio files of their own are skipped silently
+/// when recursing.
+pub fn dir_jobs_recursive(
+    dir: &Path,
+    sync: bool,
+    recursive: bool,
+    choose: &Choose,
+    warn: &mut dyn FnMut(String),
+) -> Result<Vec<Job>, String> {
+    if !recursive {
+        return dir_jobs(dir, sync, choose, warn);
+    }
+    let dirs = collect_dirs(dir, true)?;
+    let mut jobs = Vec::new();
+    for d in dirs {
+        if !dir_has_audio(&d) {
+            continue;
+        }
+        jobs.extend(dir_jobs(&d, sync, choose, warn)?);
+    }
+    Ok(jobs)
+}
+
 /// Pair a folder's audio and epub/txt files like SubPlz `-d`: several audio
 /// files and one text are one book, otherwise they pair up in sort order.
 /// Without a book, the videos retime their subtitles (files `choose` finds
@@ -712,5 +793,46 @@ impl ModelArgs {
             models: self.models.clone(),
             batch_size: self.batch_size,
         }
+    }
+}
+
+#[cfg(test)]
+mod dir_tests {
+    use super::*;
+
+    #[test]
+    fn recursive_dirs_pair_per_folder_in_natural_order() {
+        let base = std::env::temp_dir().join(format!("subthx_recurse_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let s1 = base.join("Season 1");
+        let s2 = base.join("Season 2");
+        let s10 = base.join("Season 10");
+        let hidden = base.join(".hidden");
+        for d in [&s1, &s2, &s10, &hidden] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(s1.join("ep01.mkv"), b"").unwrap();
+        std::fs::write(s1.join("ep01.ja.srt"), "1\n00:00:00,000 --> 00:00:01,000\nこんにちは世界これは日本語です\n").unwrap();
+        std::fs::write(s2.join("ep01.mkv"), b"").unwrap();
+        std::fs::write(s10.join("ep01.mkv"), b"").unwrap();
+        std::fs::write(hidden.join("skip.mkv"), b"").unwrap();
+
+        let choose = Choose { lang: "ja".into(), own: OwnOutputs(Default::default()) };
+        let mut warns = Vec::new();
+        // gen mode: finds Season 1, Season 2, Season 10 in natural order; skips .hidden
+        let gen_jobs = dir_jobs_recursive(&base, false, true, &choose, &mut |w| warns.push(w)).unwrap();
+        assert_eq!(gen_jobs.len(), 3);
+        assert!(gen_jobs[0].audios[0].starts_with(&s1));
+        assert!(gen_jobs[1].audios[0].starts_with(&s2));
+        assert!(gen_jobs[2].audios[0].starts_with(&s10));
+        assert!(warns.is_empty());
+
+        // sync mode: Season 1 pairs its srt; Season 2 & 10 do NOT steal Season 1's srt
+        let sync_jobs = dir_jobs_recursive(&base, true, true, &choose, &mut |w| warns.push(w)).unwrap();
+        assert_eq!(sync_jobs.len(), 1);
+        assert_eq!(sync_jobs[0].audios[0], s1.join("ep01.mkv"));
+        assert_eq!(sync_jobs[0].texts[0], s1.join("ep01.ja.srt"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

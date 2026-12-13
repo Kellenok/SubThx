@@ -28,6 +28,9 @@ struct Args {
     /// process folders: each folder's audio + epub/txt are paired like SubPlz -d
     #[arg(short = 'd', long = "dir")]
     dirs: Vec<PathBuf>,
+    /// also scan subfolders of -d folders (pairing files within each subfolder)
+    #[arg(short = 'r', long)]
+    recursive: bool,
     /// output file (only with a single audio file)
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -88,7 +91,17 @@ fn jobs(a: &Args, sync: bool) -> Result<Vec<Job>, String> {
     }
     for dir in &a.dirs {
         let lang = a.language.clone().unwrap_or_else(|| subthx::pipeline::model_info(&a.model.asr).languages[0].to_string());
-        jobs.extend(service::dir_jobs(dir, sync, &service::Choose::new(&lang), &mut |w| eprintln!("{w}"))?);
+        let before = jobs.len();
+        jobs.extend(service::dir_jobs_recursive(
+            dir,
+            sync,
+            a.recursive,
+            &service::Choose::new(&lang),
+            &mut |w| eprintln!("{w}"),
+        )?);
+        if !a.recursive && jobs.len() == before && service::dir_has_subdirs(dir) {
+            eprintln!("{}: no media found directly in folder (use -r/--recursive to include subfolders)", dir.display());
+        }
     }
     if jobs.is_empty() {
         return Err("nothing to do: give files or -d folders".into());
