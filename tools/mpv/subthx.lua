@@ -328,7 +328,7 @@ end
 -- ---------------------------------------------------------------------------
 -- 7. Live mode: extract chunk (dump-cache -> ffmpeg -> fallback) -> SubThx
 -- ---------------------------------------------------------------------------
-local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen)
+local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen, is_live_fallback)
     local winfo = utils.file_info(wav_path)
     local wav_dur = (winfo and winfo.size and winfo.size > 44) and ((winfo.size - 44) / 32000.0) or (chunk_end - actual_start)
     local actual_end = math.min(chunk_end, actual_start + wav_dur)
@@ -355,7 +355,23 @@ local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen)
             return
         end
         local parsed = parse_srt(stdout)
-        local _, last_end = merge_cues(parsed, actual_start)
+        local offset = actual_start
+        if is_live_fallback and #parsed > 0 then
+            -- Live ffmpeg capture took real-time seconds; if cues landed in the past
+            -- relative to current live time-pos, shift them to display right now.
+            local now_pos = mp.get_property_number("time-pos")
+            if now_pos and (actual_start + parsed[#parsed].stop) < (now_pos + 0.5) then
+                offset = now_pos - parsed[1].start
+                actual_end = now_pos
+            end
+        end
+        local _, last_end = merge_cues(parsed, offset)
+        if is_live_fallback then
+            local now_pos = mp.get_property_number("time-pos") or actual_end
+            state.cursor = math.max(state.cursor, now_pos)
+            sync_subtitles()
+            return
+        end
         -- Advance cursor to end of last completed cue (or actual_end - overlap_sec)
         -- and mark done only up to next_cursor so phrases cut at chunk end are retried cleanly.
         local next_cursor = actual_end - opts.overlap_sec
@@ -519,7 +535,7 @@ fallback_ffmpeg_extract = function(t0, t1, gen)
     if is_live_stream then
         -- Live HLS/broadcast streams start at the live edge; do not seek from 0
         table.insert(args, "-i"); table.insert(args, input_url)
-        table.insert(args, "-t"); table.insert(args, string.format("%.3f", math.min(dur, 10)))
+        table.insert(args, "-t"); table.insert(args, string.format("%.3f", math.min(dur, 6)))
     else
         local pre = math.min(5, t0)
         local fast_ss = t0 - pre
@@ -556,7 +572,7 @@ fallback_ffmpeg_extract = function(t0, t1, gen)
             osd("audio extract failed: " .. (stderr or ""):sub(1, 80), 4)
             return
         end
-        transcribe_wav_chunk(wav_path, t0, t1, gen)
+        transcribe_wav_chunk(wav_path, t0, t1, gen, is_live_stream)
     end)
 end
 
@@ -580,15 +596,24 @@ local function extract_next_chunk()
     if duration and duration > 0 and t1 > duration then t1 = duration end
     if t1 - t0 < 1.0 then return end
 
-    -- Wait for demuxer cache on non-live network streams/torrents
+    -- Wait for demuxer cache on network streams/torrents and live HLS streams (when dump-cache works)
     local path = mp.get_property("path") or ""
-    if not is_local_file(path) and not is_live_stream then
+    if not is_local_file(path) then
         local cache_end = mp.get_property_number("demuxer-cache-time")
-        if cache_end and cache_end < t0 + 5.0 then
-            return
-        end
-        if cache_end and cache_end < t1 then
-            t1 = math.max(t0 + 5.0, cache_end - 0.5)
+        if not is_live_stream then
+            if cache_end and cache_end < t0 + 5.0 then
+                return
+            end
+            if cache_end and cache_end < t1 then
+                t1 = math.max(t0 + 5.0, cache_end - 0.5)
+            end
+        elseif not state.dump_cache_failed and cache_end then
+            if cache_end < t0 + 4.0 then
+                return
+            end
+            if cache_end < t1 then
+                t1 = math.max(t0 + 3.5, cache_end - 0.5)
+            end
         end
     end
 
