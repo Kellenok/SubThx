@@ -537,11 +537,10 @@ fallback_ffmpeg_extract = function(t0, t1, gen)
         table.insert(args, "-i"); table.insert(args, input_url)
         table.insert(args, "-t"); table.insert(args, string.format("%.3f", math.min(dur, 6)))
     else
-        local pre = math.min(5, t0)
-        local fast_ss = t0 - pre
-        table.insert(args, "-ss"); table.insert(args, string.format("%.3f", fast_ss))
+        -- Single input -ss is sample-accurate in modern ffmpeg and avoids
+        -- double-shift drift from DASH/fMP4 keyframe & start_time offsets.
+        table.insert(args, "-ss"); table.insert(args, string.format("%.3f", t0))
         table.insert(args, "-i"); table.insert(args, input_url)
-        table.insert(args, "-ss"); table.insert(args, string.format("%.3f", pre))
         table.insert(args, "-t"); table.insert(args, string.format("%.3f", dur))
     end
     if not is_audio_only then
