@@ -2,6 +2,7 @@ pub mod align;
 pub mod asr;
 pub mod audio;
 pub mod batch;
+pub mod cohere;
 pub mod cuda;
 pub mod epub;
 pub mod ffmpeg;

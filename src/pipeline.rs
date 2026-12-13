@@ -21,6 +21,8 @@ pub enum AsrModel {
     Haas(String),
     /// an optimum ONNX export of a Whisper model in `models/whisper-<name>`
     Whisper(String),
+    /// Cohere Transcribe 2.0 (`cohere-2.0-nano` / `cohere-2.0`) in `models/cohere-<name>`
+    Cohere(String),
 }
 
 impl std::fmt::Display for AsrModel {
@@ -31,6 +33,7 @@ impl std::fmt::Display for AsrModel {
             AsrModel::ParakeetJa => write!(f, "parakeet-ja"),
             AsrModel::Haas(name) => write!(f, "haas-{name}"),
             AsrModel::Whisper(name) => write!(f, "whisper-{name}"),
+            AsrModel::Cohere(name) => write!(f, "cohere-{name}"),
         }
     }
 }
@@ -44,6 +47,7 @@ impl std::str::FromStr for AsrModel {
             "parakeet-ja" => Ok(AsrModel::ParakeetJa),
             "haas-ja-v1.0" => Ok(AsrModel::Haas(s["haas-".len()..].to_string())),
             "whisper-ja-anime-v0.3" | "whisper-ja-760m" | "whisper-large-v3-turbo" | "whisper-thewhisper-large-v3-turbo" => Ok(AsrModel::Whisper(s["whisper-".len()..].to_string())),
+            "cohere-2.0-nano" | "cohere-2.0" => Ok(AsrModel::Cohere(s["cohere-".len()..].to_string())),
             _ => Err(format!("unknown ASR model {s:?} ({})", CATALOG.iter().map(|m| m.id).collect::<Vec<_>>().join(", "))),
         }
     }
@@ -73,7 +77,11 @@ pub const CATALOG: &[ModelInfo] = &[
     ModelInfo { id: "whisper-large-v3-turbo", name: "Whisper Large v3 Turbo", family: "whisper", languages: WHISPER_LANGUAGES },
     // the languages of its model card: the fine-tune lost Japanese (it writes romaji)
     ModelInfo { id: "whisper-thewhisper-large-v3-turbo", name: "TheWhisper Large v3 Turbo", family: "whisper", languages: THEWHISPER_LANGUAGES },
+    ModelInfo { id: "cohere-2.0-nano", name: "Cohere Transcribe 2.0 Nano", family: "cohere", languages: COHERE_LANGUAGES },
+    ModelInfo { id: "cohere-2.0", name: "Cohere Transcribe 2.0", family: "cohere", languages: COHERE_LANGUAGES },
 ];
+
+const COHERE_LANGUAGES: &[&str] = &["ja", "en", "zh", "ko", "de", "es", "fr", "it", "pt", "nl", "pl", "el", "ar", "vi"];
 
 /// 30 s windows per Whisper batch: 8 is nearly the speed of 16 on the fused
 /// encoder (SUBTHX_WHISPER_BATCH overrides).
@@ -278,6 +286,18 @@ pub fn model_size(models: &Path, asr: &AsrModel, device: Device) -> Option<u64> 
             let dir = models.join(format!("whisper-{name}"));
             WHISPER_FILES.iter().map(|f| std::fs::metadata(dir.join(f)).ok().map(|m| m.len())).sum()
         }
+        AsrModel::Cohere(name) => {
+            let dir = models.join(format!("cohere-{name}"));
+            let size = |f: &str| std::fs::metadata(dir.join(f)).ok().map(|m| m.len());
+            Some(
+                size("encoder.fp16.onnx")?
+                    + size("encoder.fp16.onnx.data").unwrap_or(0)
+                    + size("decoder.fp16.onnx")?
+                    + size("decoder.fp16.onnx.data").unwrap_or(0)
+                    + size("tokenizer.json")?
+                    + size("cohere_config.json")?,
+            )
+        }
     }
 }
 
@@ -347,6 +367,7 @@ enum Asr {
     Parakeet(Parakeet),
     Kitsune(Kitsune),
     Whisper(crate::whisper::Whisper),
+    Cohere(crate::cohere::Cohere),
 }
 
 enum Vad {
@@ -451,6 +472,10 @@ impl Engine {
                 m.set_timestamps(!name.starts_with("thewhisper"));
                 Asr::Whisper(m)
             }
+            AsrModel::Cohere(name) => {
+                let lang = model_info(&cfg.asr).languages[0];
+                Asr::Cohere(crate::cohere::Cohere::load(&cfg.models.join(format!("cohere-{name}")), &cfg.models, cfg.device, lang)?)
+            }
         };
         let ja_punct = if !breaks_lines(&cfg.asr)
             && model_info(&cfg.asr).languages == ["ja"]
@@ -474,6 +499,12 @@ impl Engine {
                         n = whisper_dml_batch(free);
                         why = format!("{} MiB of video memory free", free >> 20);
                     }
+                } else if cfg.device == Device::Cuda && model_info(&cfg.asr).family == "cohere" {
+                    if let Some(free) = crate::sysmem::free_vram(true) {
+                        let is_2b = cfg.asr.to_string() == "cohere-2.0";
+                        n = if is_2b { fit_batch(free, 1000, 75, 32) } else { fit_batch(free, 2200, 45, 64) };
+                        why = format!("{} MiB of video memory free", free >> 20);
+                    }
                 }
                 eprintln!("batch size {n} ({why})");
                 n
@@ -487,8 +518,10 @@ impl Engine {
     /// Transcribe in `language` (ISO 639-1) from now on: Whisper's language
     /// token, and the audio track of files that have several.
     pub fn set_language(&mut self, language: &str) -> Result<(), String> {
-        if let Asr::Whisper(m) = &mut self.asr {
-            m.set_language(language)?;
+        match &mut self.asr {
+            Asr::Whisper(m) => m.set_language(language)?,
+            Asr::Cohere(m) => m.set_language(language)?,
+            _ => {}
         }
         self.language = Some(language.to_string());
         Ok(())
@@ -556,6 +589,17 @@ impl Engine {
                 .into_iter()
                 .map(|u| (u.start, u.end, u.text))
                 .collect()),
+            Asr::Cohere(m) => {
+                if self.word_timestamps {
+                    Ok(m
+                        .transcribe_words_with(wav, chunks, self.batch_size, on_batch)?
+                        .into_iter()
+                        .map(|w| (w.start_sample, w.end_sample, w.text))
+                        .collect())
+                } else {
+                    m.transcribe_with(wav, chunks, self.batch_size, on_batch)
+                }
+            }
         }
     }
 
@@ -815,6 +859,10 @@ impl Engine {
             if let Asr::Whisper(m) = &self.asr {
                 let p = m.profile;
                 eprintln!("  whisper: features {:.2}s, encoder {:.2}s, decoder {:.2}s, alignment {:.2}s", p[0], p[1], p[2], p[3]);
+            }
+            if let Asr::Cohere(m) = &self.asr {
+                let p = m.profile;
+                eprintln!("  cohere: mel {:.2}s, encoder {:.2}s, decoder {:.2}s", p[0], p[1], p[2]);
             }
         }
 
