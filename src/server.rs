@@ -1123,8 +1123,10 @@ async fn models(State(app): State<Shared>) -> Json<serde_json::Value> {
             "languages": m.languages,
             "installed": size.is_some(),
             "size": size,
+            "path": size.map(|_| app.base.models.join(m.id)),
             "downloadable": crate::model_dl::source(m.id).is_some(),
             "download": download,
+            "url": crate::model_dl::hf_url(m.id),
         }));
     }
     languages.sort();
@@ -1220,6 +1222,34 @@ async fn models_unload(State(app): State<Shared>) -> ApiResult<Json<serde_json::
     let _ = rx.await;
     let model = app.model.lock().unwrap().clone();
     Ok(Json(serde_json::json!({ "model": model })))
+}
+
+/// Remove a downloaded model directory from `<models>/<id>`, unloading it first if active.
+async fn model_delete(State(app): State<Shared>, UrlPath(id): UrlPath<String>) -> ApiResult<Json<serde_json::Value>> {
+    if !crate::pipeline::CATALOG.iter().any(|m| m.id == id) {
+        return Err(bad(format!("unknown model {id:?}")));
+    }
+    if app.models_dl.lock().unwrap().get(&id).is_some_and(|d| d.running) {
+        return Err(ApiError(StatusCode::CONFLICT, "download_running".into()));
+    }
+    let is_loaded = {
+        let m = app.model.lock().unwrap();
+        m.loaded && m.asr == id
+    };
+    if is_loaded {
+        let (tx, rx) = oneshot::channel();
+        app.send(Msg::Unload(tx))?;
+        let _ = rx.await;
+    }
+    let dir = app.base.models.join(&id);
+    if dir.exists() {
+        tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&dir))
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    app.models_dl.lock().unwrap().remove(&id);
+    Ok(Json(serde_json::json!({ "deleted": id })))
 }
 
 /// OpenAI `POST /v1/audio/transcriptions` (multipart: file, model,
@@ -1328,6 +1358,7 @@ fn router(app: Shared) -> Router {
         .route("/v1/models/updates", get(models_updates))
         .route("/v1/models/load", post(models_load))
         .route("/v1/models/unload", post(models_unload))
+        .route("/v1/models/{id}", axum::routing::delete(model_delete))
         .route("/v1/models/{id}/download", post(model_download))
         .route("/v1/cuda", get(cuda_status))
         .route("/v1/cuda/download", post(cuda_download))

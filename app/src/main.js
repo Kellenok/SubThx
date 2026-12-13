@@ -63,6 +63,7 @@ const host = {
     return Array.isArray(r) ? r : [r];
   },
   reveal: (path) => tauri?.core.invoke("reveal", { path }),
+  openUrl: (url) => (tauri ? tauri.core.invoke("open_url", { url }) : window.open(url, "_blank", "noopener")),
   restart: () => tauri?.core.invoke("restart"),
 };
 
@@ -126,6 +127,7 @@ const MODEL_HINTS = {
   "kitsune-p0.05b": "m005",
   "kitsune-p0.1b": "m01",
   "kitsune-p0.3b": "m03",
+  "kanaria-v1.0": "mKanaria",
   "parakeet-ja": "mParakeetJa",
   "haas-ja-v1.0": "mHaasJa",
   "cohere-2.0-nano": "mCohereNano",
@@ -1067,7 +1069,9 @@ function pathControl(value, key) {
 /** the models for the subtitle language, as rows of the model menu */
 function modelChoices() {
   const s = state.snap.settings;
-  const fitting = state.catalog.filter((m) => m.languages.includes(s.language || "ja"));
+  const fitting = state.catalog.filter(
+    (m) => m.languages.includes(s.language || "ja") && (m.installed !== false || !!m.downloadable || m.id === s.asr),
+  );
   const list = fitting.length ? fitting : [{ id: s.asr, name: modelName(s.asr), installed: true }];
   return list.map((m) => ({
     value: m.id,
@@ -1076,6 +1080,8 @@ function modelChoices() {
     downloadable: !!m.downloadable,
     download: m.download ?? null,
     size: m.size,
+    path: m.path ?? null,
+    url: m.url ?? null,
     hint: MODEL_HINTS[m.id] ? t(MODEL_HINTS[m.id]) : null,
   }));
 }
@@ -1083,6 +1089,10 @@ function modelChoices() {
 let modelMenu = null;
 let pollTimer = 0;
 let updatesChecked = false;
+let showAllModels = false;
+
+const CORE_JA = new Set(["whisper-ja-anime-v0.3", "kanaria-v1.0", "kitsune-p0.05b"]);
+const CORE_OTHER = new Set(["whisper-thewhisper-large-v3-turbo", "parakeet-ultra", "parakeet-redux"]);
 
 async function checkModelUpdates() {
   if (updatesChecked) return;
@@ -1103,6 +1113,13 @@ function modelPicker() {
   const menu = h("div.menu.model-menu", { id, popover: "auto", role: "menu" });
   menu.addEventListener("toggle", (e) => {
     if (e.newState === "open") checkModelUpdates();
+    else {
+      closeModelCtxMenu();
+      if (showAllModels) {
+        showAllModels = false;
+        renderModelMenu();
+      }
+    }
   });
   trigger.style.setProperty("anchor-name", `--${id}`);
   menu.style.setProperty("position-anchor", `--${id}`);
@@ -1114,13 +1131,48 @@ function modelPicker() {
 function renderModelMenu() {
   if (!modelMenu) return;
   const s = state.snap.settings;
+  const lang = s.language || "ja";
   const choices = modelChoices();
   const cur = choices.find((c) => c.value === s.asr);
   modelMenu.trigger.replaceChildren(
-    h("span.model-name", {}, cur?.label ?? modelName(s.asr)),
-    cur?.size ? h("span.opt-meta", {}, fmtBytes(cur.size)) : null,
+    ...[h("span.model-name", {}, cur?.label ?? modelName(s.asr)), cur?.size ? h("span.opt-meta", {}, fmtBytes(cur.size)) : null].filter(Boolean),
   );
-  modelMenu.menu.replaceChildren(...choices.map(modelRow));
+  const coreSet = lang === "ja" ? CORE_JA : CORE_OTHER;
+  const isCore = (c) => coreSet.has(c.value) || c.installed || c.value === s.asr || !!c.download?.running;
+  const core = choices.filter(isCore);
+  const extra = choices.filter((c) => !isCore(c));
+  if (!extra.length || choices.length <= 6) {
+    modelMenu.menu.replaceChildren(...choices.map(modelRow));
+    return;
+  }
+  const rows = [...core.map(modelRow), h("div.menu-divider", {})];
+  if (showAllModels) rows.push(...extra.map(modelRow));
+  const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  chev.setAttribute("width", "14");
+  chev.setAttribute("height", "14");
+  chev.setAttribute("viewBox", "0 0 16 16");
+  chev.setAttribute("fill", "none");
+  chev.setAttribute("stroke", "currentColor");
+  chev.setAttribute("stroke-width", "1.6");
+  chev.setAttribute("stroke-linecap", "round");
+  chev.setAttribute("stroke-linejoin", "round");
+  chev.innerHTML = '<path d="M4 6l4 4 4-4"/>';
+  rows.push(
+    h(
+      "button.menu-more",
+      {
+        type: "button",
+        "aria-expanded": String(showAllModels),
+        onclick: () => {
+          showAllModels = !showAllModels;
+          renderModelMenu();
+        },
+      },
+      h("span", {}, showAllModels ? t("hideExtraModels") : t("moreModels", extra.length)),
+      chev,
+    ),
+  );
+  modelMenu.menu.replaceChildren(...rows);
 }
 
 function modelRow(c) {
@@ -1159,7 +1211,107 @@ function modelRow(c) {
   } else if (c.installed && c.downloadable && state.modelUpdates[c.value]) {
     action = iconBtn(ICON.retry, t("modelUpdate"), () => downloadModel(c.value));
   }
-  return h("div.model-row", {}, pick, action);
+  return h("div.model-row", { oncontextmenu: (e) => openModelCtxMenu(e, c) }, pick, action);
+}
+
+let modelCtxEl = null;
+
+function closeModelCtxMenu() {
+  if (!modelCtxEl) return;
+  try {
+    modelCtxEl.hidePopover();
+  } catch {}
+  modelCtxEl.remove();
+  modelCtxEl = null;
+}
+
+function openModelCtxMenu(e, c) {
+  const canDelete = c.installed && !c.download?.running;
+  const canReveal = c.installed && !!c.path && !!tauri;
+  if (!c.url && !canReveal && !canDelete) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeModelCtxMenu();
+
+  const items = [];
+  if (c.url) {
+    items.push(
+      h(
+        "button.menu-item",
+        {
+          type: "button",
+          onclick: () => {
+            closeModelCtxMenu();
+            host.openUrl(c.url);
+          },
+        },
+        t("openOnHf"),
+      ),
+    );
+  }
+  if (canReveal) {
+    items.push(
+      h(
+        "button.menu-item",
+        {
+          type: "button",
+          onclick: () => {
+            closeModelCtxMenu();
+            host.reveal(c.path);
+          },
+        },
+        t("showInFolder"),
+      ),
+    );
+  }
+  if (canDelete) {
+    items.push(
+      h(
+        "button.menu-item.danger",
+        {
+          type: "button",
+          onclick: () => {
+            closeModelCtxMenu();
+            deleteModel(c.value, c.label);
+          },
+        },
+        t("deleteModel"),
+      ),
+    );
+  }
+
+  const ctx = h("div.menu.ctx-menu", { popover: "manual", role: "menu" }, ...items);
+  // Mount inside modelMenu.menu so clicking ctx doesn't trigger popover="auto" light-dismiss before click fires.
+  (modelMenu?.menu || document.body).appendChild(ctx);
+  ctx.showPopover();
+  const rect = ctx.getBoundingClientRect();
+  const x = Math.min(e.clientX, window.innerWidth - rect.width - 8);
+  const y = Math.min(e.clientY, window.innerHeight - rect.height - 8);
+  ctx.style.left = `${Math.max(8, x)}px`;
+  ctx.style.top = `${Math.max(8, y)}px`;
+  modelCtxEl = ctx;
+
+  const dismiss = (ev) => {
+    if (ev.type === "keydown" && ev.key !== "Escape") return;
+    if (ev.type === "pointerdown" && ctx.contains(ev.target)) return;
+    closeModelCtxMenu();
+    window.removeEventListener("pointerdown", dismiss, true);
+    window.removeEventListener("keydown", dismiss, true);
+  };
+  window.addEventListener("pointerdown", dismiss, true);
+  window.addEventListener("keydown", dismiss, true);
+}
+
+async function deleteModel(id, label) {
+  try {
+    await api(`/v1/models/${id}`, { method: "DELETE" });
+    delete state.modelUpdates[id];
+    await refreshCatalog();
+    renderModelMenu();
+    toast(t("modelDeleted", label));
+  } catch (e) {
+    toast(errorText(e.message));
+  }
 }
 
 async function downloadModel(id) {

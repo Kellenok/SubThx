@@ -174,6 +174,11 @@ fn open_path(path: PathBuf) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn restart(app: tauri::AppHandle) {
     app.restart();
 }
@@ -197,7 +202,7 @@ fn main() {
             });
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_state, save_settings, reveal, open_path, restart])
+        .invoke_handler(tauri::generate_handler![get_state, save_settings, reveal, open_path, open_url, restart])
         .run(tauri::generate_context!())
         .expect("error while running subthx");
 }

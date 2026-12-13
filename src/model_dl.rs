@@ -47,6 +47,7 @@ pub fn source(id: &str) -> Option<Source> {
     };
     let s = match id {
         "kitsune-p0.05b" | "kitsune-p0.1b" | "kitsune-p0.3b" => sub("subthx/kitsune-onnx", &["nemo80_fbanks.npy"]),
+        "kanaria-v1.0" => sub("subthx/kanaria-onnx", &[]),
         "parakeet-ultra" | "parakeet-redux" => sub("subthx/parakeet-v3-onnx", &["nemo128_fbanks.npy"]),
         "cohere-2.0-nano" | "cohere-2.0" => sub("subthx/cohere-transcribe-2.0-onnx", &["nemo128_fbanks.npy"]),
         "haas-ja-v1.0" => Source {
@@ -64,6 +65,27 @@ pub fn source(id: &str) -> Option<Source> {
     Some(s)
 }
 
+/// Official upstream Hugging Face model page URL for a catalog entry.
+pub fn hf_url(id: &str) -> Option<String> {
+    let repo = match id {
+        "kitsune-p0.05b" => "Multy123/kitsune-transcribe-p0.05b-ja",
+        "kitsune-p0.1b" => "Multy123/kitsune-transcribe-p0.1b-ja",
+        "kitsune-p0.3b" => "Multy123/kitsune-transcribe-p0.3b-ja",
+        "kanaria-v1.0" => "Parakeet-Inc/kanaria",
+        "parakeet-ja" => "nvidia/parakeet-tdt_ctc-0.6b-ja",
+        "haas-ja-v1.0" => "Sanami/haas-ja-onnx",
+        "parakeet-ultra" | "parakeet-redux" => "nvidia/parakeet-tdt-0.6b-v3",
+        "cohere-2.0-nano" => "CohereLabs/cohere-transcribe-2.0-nano",
+        "cohere-2.0" => "CohereLabs/cohere-transcribe-2.0",
+        "whisper-ja-anime-v0.3" => "efwkjn/whisper-ja-anime-v0.3",
+        "whisper-ja-760m" => "kotoba-tech/kotoba-whisper-v2.0",
+        "whisper-large-v3-turbo" => "openai/whisper-large-v3-turbo",
+        "whisper-thewhisper-large-v3-turbo" => "TheStageAI/thewhisper-large-v3-turbo",
+        _ => return source(id).map(|s| format!("https://huggingface.co/{}", s.repo)),
+    };
+    Some(format!("https://huggingface.co/{repo}"))
+}
+
 /// The voice activity models every transcription needs (pyannote default + firered fallback).
 const VAD_REPO: &str = "subthx/firered-vad-onnx";
 const PYANNOTE_VAD_REPO: &str = "subthx/pyannote-vad-onnx";
@@ -71,7 +93,7 @@ const PYANNOTE_VAD_REPO: &str = "subthx/pyannote-vad-onnx";
 const JA_PUNCT_REPO: &str = "subthx/ja-punct-onnx";
 
 fn needs_ja_punct(id: &str) -> bool {
-    id.starts_with("kitsune-") || id.starts_with("haas-") || id == "parakeet-ja"
+    id.starts_with("kitsune-") || id.starts_with("haas-") || id.starts_with("kanaria-") || id == "parakeet-ja"
 }
 
 #[derive(Deserialize)]

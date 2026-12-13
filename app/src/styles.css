@@ -1400,7 +1400,7 @@ body:not(:has(.winctl:not([hidden]))) .bar-end {
   transform: translateY(-2px) rotate(45deg);
 }
 
-.model-menu {
+.menu.model-menu {
   width: min(360px, calc(100vw - 32px));
   max-height: min(360px, 60vh);
   overflow-y: auto;
@@ -1448,6 +1448,59 @@ body:not(:has(.winctl:not([hidden]))) .bar-end {
 .model-meter {
   width: 72px;
   margin-right: 8px;
+}
+
+.menu-divider {
+  height: 1px;
+  background: var(--rule);
+  margin: 4px 8px;
+}
+
+.menu-more {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border: 0;
+  border-radius: calc(var(--r-card) - 6px);
+  background: none;
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.menu-more:hover,
+.menu-more:focus-visible {
+  background: var(--well);
+  color: var(--ink);
+  outline: none;
+}
+
+.menu-more svg {
+  transition: transform 160ms var(--ease-out);
+}
+
+.menu-more[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.ctx-menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  min-width: 190px;
+  z-index: 100;
+}
+
+.menu-item.danger {
+  color: var(--danger);
+}
+
+.menu-item.danger:hover,
+.menu-item.danger:focus-visible {
+  background: var(--danger-wash);
 }
 
 /* the small modal (CUDA prompt): a title, a short body, the buttons */

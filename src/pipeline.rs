@@ -23,6 +23,8 @@ pub enum AsrModel {
     Whisper(String),
     /// Cohere Transcribe 2.0 (`cohere-2.0-nano` / `cohere-2.0`) in `models/cohere-<name>`
     Cohere(String),
+    /// Kanaria (Parakeet-Inc/kanaria, 262M stateless RNN-T) in `models/kanaria-<ver>` (Kaldi 80-bin fbank)
+    Kanaria(String),
 }
 
 impl std::fmt::Display for AsrModel {
@@ -34,6 +36,7 @@ impl std::fmt::Display for AsrModel {
             AsrModel::Haas(name) => write!(f, "haas-{name}"),
             AsrModel::Whisper(name) => write!(f, "whisper-{name}"),
             AsrModel::Cohere(name) => write!(f, "cohere-{name}"),
+            AsrModel::Kanaria(ver) => write!(f, "kanaria-{ver}"),
         }
     }
 }
@@ -48,6 +51,7 @@ impl std::str::FromStr for AsrModel {
             "haas-ja-v1.0" => Ok(AsrModel::Haas(s["haas-".len()..].to_string())),
             "whisper-ja-anime-v0.3" | "whisper-ja-760m" | "whisper-large-v3-turbo" | "whisper-thewhisper-large-v3-turbo" => Ok(AsrModel::Whisper(s["whisper-".len()..].to_string())),
             "cohere-2.0-nano" | "cohere-2.0" => Ok(AsrModel::Cohere(s["cohere-".len()..].to_string())),
+            "kanaria-v1.0" => Ok(AsrModel::Kanaria(s["kanaria-".len()..].to_string())),
             _ => Err(format!("unknown ASR model {s:?} ({})", CATALOG.iter().map(|m| m.id).collect::<Vec<_>>().join(", "))),
         }
     }
@@ -68,6 +72,7 @@ pub const CATALOG: &[ModelInfo] = &[
     ModelInfo { id: "kitsune-p0.05b", name: "Kitsune 0.05B", family: "kitsune", languages: &["ja"] },
     ModelInfo { id: "kitsune-p0.1b", name: "Kitsune 0.1B", family: "kitsune", languages: &["ja"] },
     ModelInfo { id: "kitsune-p0.3b", name: "Kitsune 0.3B", family: "kitsune", languages: &["ja"] },
+    ModelInfo { id: "kanaria-v1.0", name: "Kanaria v1.0", family: "kanaria", languages: &["ja"] },
     ModelInfo { id: "parakeet-ja", name: "Parakeet JA", family: "parakeet", languages: &["ja"] },
     ModelInfo { id: "haas-ja-v1.0", name: "Haas JA v1.0", family: "haas", languages: &["ja"] },
     ModelInfo { id: "parakeet-ultra", name: "Parakeet Ultra", family: "parakeet", languages: V3_LANGUAGES },
@@ -264,6 +269,13 @@ pub fn model_size(models: &Path, asr: &AsrModel, device: Device) -> Option<u64> 
             let dir = models.join(format!("kitsune-{size}"));
             std::fs::metadata(dir.join(kitsune_file(&dir, device))).ok().map(|m| m.len())
         }
+        AsrModel::Kanaria(ver) => {
+            let dir = models.join(format!("kanaria-{ver}"));
+            let enc = crate::kanaria::encoder_file(&dir, device);
+            let join = crate::kanaria::joiner_file(&dir);
+            let size = |f: &str| std::fs::metadata(dir.join(f)).ok().map(|m| m.len());
+            Some(size(enc)? + size("decoder.onnx")? + size(join)? + size("tokens.txt")?)
+        }
         AsrModel::ParakeetV3(name) => {
             let dir = models.join(format!("parakeet-{name}"));
             let (enc, dec, _) = parakeet_v3_files(&dir, device);
@@ -368,6 +380,7 @@ enum Asr {
     Kitsune(Kitsune),
     Whisper(crate::whisper::Whisper),
     Cohere(crate::cohere::Cohere),
+    Kanaria(crate::kanaria::Kanaria),
 }
 
 enum Vad {
@@ -437,6 +450,10 @@ impl Engine {
             AsrModel::Kitsune(size) => {
                 let dir = cfg.models.join(format!("kitsune-{size}"));
                 Asr::Kitsune(Kitsune::load(&dir, kitsune_file(&dir, cfg.device), &mel, cfg.device)?)
+            }
+            AsrModel::Kanaria(ver) => {
+                let dir = cfg.models.join(format!("kanaria-{ver}"));
+                Asr::Kanaria(crate::kanaria::Kanaria::load(&dir, cfg.device)?)
             }
             AsrModel::ParakeetV3(name) => {
                 let dir = cfg.models.join(format!("parakeet-{name}"));
@@ -515,6 +532,11 @@ impl Engine {
                             32
                         };
                         n = if is_2b { fit_batch(free, 1000, 75, cap) } else { fit_batch(free, 2200, 45, cap) };
+                        why = format!("{} MiB of video memory free", free >> 20);
+                    }
+                } else if cfg.device != Device::Cpu && model_info(&cfg.asr).family == "kanaria" {
+                    if let Some(free) = crate::sysmem::free_vram(cfg.device == Device::Cuda) {
+                        n = fit_batch(free, 800, 30, 32);
                         why = format!("{} MiB of video memory free", free >> 20);
                     }
                 }
@@ -628,6 +650,20 @@ impl Engine {
                         .collect())
                 } else {
                     m.transcribe_with(wav, chunks, self.batch_size, on_batch)
+                }
+            }
+            Asr::Kanaria(m) => {
+                if self.word_timestamps {
+                    Ok(m
+                        .transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?
+                        .into_iter()
+                        .flat_map(|toks| toks.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
+                        .collect())
+                } else if use_punct {
+                    let per_chunk = m.transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?;
+                    self.ja_punct.as_mut().unwrap().split_chunks(chunks, &per_chunk)
+                } else {
+                    Ok(with_chunks(m.transcribe_with(wav, chunks, self.batch_size, on_batch)?))
                 }
             }
         }

@@ -7,6 +7,7 @@ subthx downloads its models from the [subthx organization](https://huggingface.c
 | Model | Purpose | Source license |
 |---|---|---|
 | Kitsune 0.05B / 0.1B / 0.3B (by Multy123) | Japanese, anime and drama | CC BY-NC 4.0 (non-commercial use) |
+| Kanaria v1.0 (Parakeet-Inc) | Japanese (262M stateless RNN-T) | Apache-2.0 |
 | Haas JA v1.0 (Third Intelligence, ONNX by Sanami) | Japanese (FastConformer + KDA TDT) | Apache-2.0 |
 | Cohere Transcribe 2.0 / 2.0 Nano (CohereLabs) | 14 languages (Conformer encoder-decoder) | Apache-2.0 |
 | Parakeet TDT 0.6B v3, redux and ultra (NVIDIA, moondream, Olicorne) | 25 European languages | the upstream cards have no license |
@@ -24,6 +25,7 @@ Each repository's card on Hugging Face lists its base models, quantization and f
 | Repository | Contents |
 |---|---|
 | [kitsune-onnx](https://huggingface.co/subthx/kitsune-onnx) | Kitsune 0.05B, 0.1B, 0.3B (CTC, mixed-precision GPU and int8 CPU graphs) and the mel filterbank |
+| [kanaria-onnx](https://huggingface.co/subthx/kanaria-onnx) | Kanaria v1.0 (fp16 GPU and q8 CPU encoder, stateless decoder, argmax joiner) |
 | [Sanami/haas-ja-onnx](https://huggingface.co/Sanami/haas-ja-onnx) | Haas JA v1.0 (fp16 for GPU, int8dyn_mm for CPU, SentencePiece tokenizer) |
 | [cohere-transcribe-2.0-onnx](https://huggingface.co/subthx/cohere-transcribe-2.0-onnx) | Cohere Transcribe 2.0 & 2.0 Nano (fp16 encoder/decoder with fused MHA) and the mel filterbank |
 | [parakeet-v3-onnx](https://huggingface.co/subthx/parakeet-v3-onnx) | Parakeet redux and ultra (encoder and decoder graphs for GPU and CPU) and the mel filterbank |
