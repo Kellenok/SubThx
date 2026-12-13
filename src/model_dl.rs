@@ -147,6 +147,41 @@ fn wanted(agent: &ureq::Agent, models: &Path, id: &str) -> Result<Vec<(&'static 
     Ok(out)
 }
 
+/// Check which installed models in `ids` have newer/missing files in their HF
+/// manifest (by file size). Network errors are ignored so offline use is silent.
+pub fn check_updates(models: &Path, ids: &[String]) -> std::collections::BTreeMap<String, bool> {
+    let mut out = std::collections::BTreeMap::new();
+    let agent = crate::cuda::agent();
+    let mut cache: std::collections::HashMap<&'static str, Option<Manifest>> = std::collections::HashMap::new();
+    for id in ids {
+        let Some(src) = source(id) else { continue };
+        let mut stale = false;
+        if let Some(pinned) = src.files {
+            for &(remote, size, _) in pinned {
+                let local = format!("{}/{remote}", src.folder);
+                if std::fs::metadata(models.join(local)).map(|m| m.len() != size).unwrap_or(true) {
+                    stale = true;
+                    break;
+                }
+            }
+        } else if let Some(m) = cache.entry(src.repo).or_insert_with(|| manifest(&agent, src.repo).ok()).as_ref() {
+            let prefix = format!("{}/", src.folder);
+            for (path, e) in &m.files {
+                if path.starts_with(&prefix) || src.extra.contains(&path.as_str()) {
+                    if std::fs::metadata(models.join(path)).map(|md| md.len() != e.size).unwrap_or(true) {
+                        stale = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if stale {
+            out.insert(id.clone(), true);
+        }
+    }
+    out
+}
+
 /// Download the files of `id` that are missing into `models`, each checked
 /// against its sha256 before it takes its final name. `progress` is called as
 /// bytes arrive; an error from it cancels.

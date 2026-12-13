@@ -1091,9 +1091,14 @@ async fn model_download(State(app): State<Shared>, UrlPath(id): UrlPath<String>)
             }
             Ok(())
         });
+        let ok = r.is_ok();
         if let Some(c) = a.models_dl.lock().unwrap().get_mut(&key) {
             c.running = false;
             c.error = r.err().map(|e| failure_code("model download", e));
+        }
+        if ok && a.model.lock().unwrap().asr == key {
+            let (tx, _rx) = oneshot::channel();
+            let _ = a.send(Msg::Unload(tx));
         }
     });
     let c = app.models_dl.lock().unwrap().get(&id).cloned().unwrap_or_default();
@@ -1130,6 +1135,28 @@ async fn models(State(app): State<Shared>) -> Json<serde_json::Value> {
         "languages": languages,
         "devices": ["cuda", "directml", "cpu"],
     }))
+}
+
+async fn models_updates(State(app): State<Shared>) -> Json<serde_json::Value> {
+    let model = app.model.lock().unwrap().clone();
+    let device: crate::vad::Device = model.device.parse().unwrap_or(crate::vad::Device::Cpu);
+    let installed: Vec<String> = crate::pipeline::CATALOG
+        .iter()
+        .filter(|m| {
+            crate::model_dl::source(m.id).is_some()
+                && m.id
+                    .parse::<crate::pipeline::AsrModel>()
+                    .ok()
+                    .and_then(|asr| crate::pipeline::model_size(&app.base.models, &asr, device))
+                    .is_some()
+        })
+        .map(|m| m.id.to_string())
+        .collect();
+    let dir = app.base.models.clone();
+    let updates = tokio::task::spawn_blocking(move || crate::model_dl::check_updates(&dir, &installed))
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "updates": updates }))
 }
 
 #[derive(Deserialize)]
@@ -1298,6 +1325,7 @@ fn router(app: Shared) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/models", get(models))
+        .route("/v1/models/updates", get(models_updates))
         .route("/v1/models/load", post(models_load))
         .route("/v1/models/unload", post(models_unload))
         .route("/v1/models/{id}/download", post(model_download))

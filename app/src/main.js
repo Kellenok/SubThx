@@ -95,6 +95,7 @@ const state = {
   health: null,
   /** /v1/models: every known model with languages, install state, size */
   catalog: [],
+  modelUpdates: {},
   /** subtitle languages some model covers */
   languages: [],
   loading: false,
@@ -1081,12 +1082,28 @@ function modelChoices() {
 
 let modelMenu = null;
 let pollTimer = 0;
+let updatesChecked = false;
+
+async function checkModelUpdates() {
+  if (updatesChecked) return;
+  updatesChecked = true;
+  try {
+    const r = await api("/v1/models/updates");
+    state.modelUpdates = r?.updates || {};
+    renderModelMenu();
+  } catch {
+    updatesChecked = false;
+  }
+}
 
 /** the model's trigger and its menu: installed models pick, the rest download */
 function modelPicker() {
   const id = "model-menu";
   const trigger = h("button.model-trigger", { type: "button", popovertarget: id, "aria-haspopup": "menu" });
   const menu = h("div.menu.model-menu", { id, popover: "auto", role: "menu" });
+  menu.addEventListener("toggle", (e) => {
+    if (e.newState === "open") checkModelUpdates();
+  });
   trigger.style.setProperty("anchor-name", `--${id}`);
   menu.style.setProperty("position-anchor", `--${id}`);
   modelMenu = { trigger, menu };
@@ -1139,6 +1156,8 @@ function modelRow(c) {
     action = h("div.meter.model-meter", { role: "progressbar", "aria-valuemin": 0, "aria-valuemax": 100, "aria-valuenow": pct }, fill);
   } else if (!c.installed && c.downloadable) {
     action = iconBtn(ICON.download, t("modelDownload"), () => downloadModel(c.value));
+  } else if (c.installed && c.downloadable && state.modelUpdates[c.value]) {
+    action = iconBtn(ICON.retry, t("modelUpdate"), () => downloadModel(c.value));
   }
   return h("div.model-row", {}, pick, action);
 }
@@ -1146,6 +1165,7 @@ function modelRow(c) {
 async function downloadModel(id) {
   try {
     await api(`/v1/models/${id}/download`, { method: "POST" });
+    delete state.modelUpdates[id];
   } catch (e) {
     toast(errorText(e.message));
   }
