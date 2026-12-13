@@ -504,10 +504,17 @@ impl Engine {
                         n = whisper_dml_batch(free);
                         why = format!("{} MiB of video memory free", free >> 20);
                     }
-                } else if cfg.device == Device::Cuda && model_info(&cfg.asr).family == "cohere" {
-                    if let Some(free) = crate::sysmem::free_vram(true) {
+                } else if cfg.device != Device::Cpu && model_info(&cfg.asr).family == "cohere" {
+                    if let Some(free) = crate::sysmem::free_vram(cfg.device == Device::Cuda) {
                         let is_2b = cfg.asr.to_string() == "cohere-2.0";
-                        n = if is_2b { fit_batch(free, 1000, 75, 32) } else { fit_batch(free, 2200, 45, 64) };
+                        let cap = if cfg.device == Device::Cuda {
+                            if is_2b { 32 } else { 64 }
+                        } else if is_2b {
+                            16
+                        } else {
+                            32
+                        };
+                        n = if is_2b { fit_batch(free, 1000, 75, cap) } else { fit_batch(free, 2200, 45, cap) };
                         why = format!("{} MiB of video memory free", free >> 20);
                     }
                 }

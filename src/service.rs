@@ -764,7 +764,7 @@ pub fn add_dll_dir(dir: &Path) -> Result<(), String> {
 /// Model options shared by `sync`, `gen` and `serve`.
 #[derive(clap::Args, Clone, Debug)]
 pub struct ModelArgs {
-    /// speech recognition model: kitsune-p0.05b, kitsune-p0.1b, kitsune-p0.3b, haas-ja-v1.0, parakeet-ultra, parakeet-redux, whisper-*
+    /// speech recognition model: kitsune-p0.05b, kitsune-p0.1b, kitsune-p0.3b, haas-ja-v1.0, cohere-2.0-nano, cohere-2.0, parakeet-ultra, parakeet-redux, whisper-*
     #[arg(long, default_value = "kitsune-p0.05b")]
     pub asr: crate::pipeline::AsrModel,
     /// voice activity detector: pyannote (speaker-aware, default) or firered

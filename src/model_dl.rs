@@ -48,6 +48,7 @@ pub fn source(id: &str) -> Option<Source> {
     let s = match id {
         "kitsune-p0.05b" | "kitsune-p0.1b" | "kitsune-p0.3b" => sub("subthx/kitsune-onnx", &["nemo80_fbanks.npy"]),
         "parakeet-ultra" | "parakeet-redux" => sub("subthx/parakeet-v3-onnx", &["nemo128_fbanks.npy"]),
+        "cohere-2.0-nano" | "cohere-2.0" => sub("subthx/cohere-transcribe-2.0-onnx", &["nemo128_fbanks.npy"]),
         "haas-ja-v1.0" => Source {
             repo: "Sanami/haas-ja-onnx",
             folder: id.to_string(),
