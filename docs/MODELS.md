@@ -8,11 +8,14 @@ subthx downloads its models from the [subthx organization](https://huggingface.c
 |---|---|---|
 | Kitsune 0.05B / 0.1B / 0.3B (by Multy123) | Japanese, anime and drama | CC BY-NC 4.0 (non-commercial use) |
 | Haas JA v1.0 (Third Intelligence, ONNX by Sanami) | Japanese (FastConformer + KDA TDT) | Apache-2.0 |
+| Cohere Transcribe 2.0 / 2.0 Nano (CohereLabs, local ONNX export) | 14 languages (Conformer encoder-decoder) | Apache-2.0 |
 | Parakeet TDT 0.6B v3, redux and ultra (NVIDIA, moondream, Olicorne) | 25 European languages | the upstream cards have no license |
 | Whisper JA Anime v0.3 (efwkjn, willopcbeta) | Japanese | the upstream cards have no license |
 | Whisper Large v3 Turbo (OpenAI, onnx-community) | multilingual | MIT |
 | TheWhisper Large v3 Turbo (TheStageAI) | multilingual | CC BY 4.0 |
-| FireRedVAD (FireRedTeam) | speech detection, always needed | Apache-2.0 |
+| Pyannote VAD (`segmentation-3.0` / `community-1`, pyannote) | speaker-aware speech detection (default VAD) | MIT / CC BY 4.0 |
+| FireRedVAD (FireRedTeam) | fast speech detection (fallback / `--vad firered`) | Apache-2.0 |
+| `ja-punct` (Japanese punctuation restoration) | sentence splitting & punctuation for Kitsune / Haas / Parakeet JA | Apache-2.0 |
 
 Each repository's card on Hugging Face lists its base models, quantization and files.
 
@@ -26,9 +29,11 @@ Each repository's card on Hugging Face lists its base models, quantization and f
 | [whisper-ja-anime-onnx](https://huggingface.co/subthx/whisper-ja-anime-onnx) | Whisper JA Anime v0.3 (encoder and decoder graphs) |
 | [whisper-large-v3-turbo-onnx](https://huggingface.co/subthx/whisper-large-v3-turbo-onnx) | Whisper Large v3 Turbo |
 | [thewhisper-large-v3-turbo-onnx](https://huggingface.co/subthx/thewhisper-large-v3-turbo-onnx) | TheWhisper Large v3 Turbo |
+| [pyannote-vad-onnx](https://huggingface.co/subthx/pyannote-vad-onnx) | Pyannote VAD (`sincnet` and `bilstm`, fp32 and fp16) |
 | [firered-vad-onnx](https://huggingface.co/subthx/firered-vad-onnx) | FireRedVAD (fp32 and fp16) and its CMVN file |
+| [ja-punct-onnx](https://huggingface.co/subthx/ja-punct-onnx) | Japanese punctuation & sentence-boundary model for non-Whisper Japanese ASR |
 
-The app downloads the VAD with every model, because every transcription needs it.
+The app automatically downloads the VAD models with every ASR model (and `ja-punct` with Japanese Parakeet/Kitsune/Haas models). Cohere 2.0 / 2.0 Nano are currently exported locally with `tools/export_cohere.py`.
 
 ## Licenses
 

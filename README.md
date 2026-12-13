@@ -46,7 +46,7 @@ subthx.exe gen "episode.mkv" --asr haas-ja-v1.0 --word-timestamps
 subthx.exe serve --models models --device cuda
 ```
 
-Run `subthx.exe sync --help` or `subthx.exe gen --help` for all options (`-d <folder>` batch-processes folders; `--batch-size` overrides automatic VRAM/RAM batch sizing).
+Run `subthx.exe sync --help` or `subthx.exe gen --help` for all options (`-d <folder>` batch-processes folders, `-r` recurses into subfolders; `--batch-size` overrides automatic VRAM/RAM batch sizing).
 
 ## Which model to pick
 

@@ -25,15 +25,18 @@ subthx/
 
 ```
 audio or video (m4b, mp3, flac, ogg, opus, wav, mp4, mkv, webm…)
-  │  media.rs   chapters: QuickTime chapter track, chpl, ID3 CHAP, the rest via ffprobe
-  │  audio.rs   decoding (symphonia, ffmpeg when needed) → 16 kHz mono
+  │  media.rs       chapters: QuickTime chapter track, chpl, ID3 CHAP, the rest via ffprobe
+  │  audio.rs       streaming decode (symphonia, ffmpeg fallback) → 16 kHz mono (runs in parallel with VAD+ASR)
   ▼
-FireRedVAD     vad.rs   fbank (kaldi) → CMVN → DFSMN (ONNX) → smoothing
-  │                     → speech segments (up to 8 s)
+VAD                 pyannote_vad.rs  SincNet + BiLSTM speaker-aware VAD (default, splits on speaker changes)
+  │                 vad.rs           FireRedVAD: fbank (kaldi) → CMVN → DFSMN (ONNX) → smoothing
   ▼
-recognition    mel.rs   log-mel as in NeMo (80 or 128 bands)
-  │            kitsune.rs  CTC, argmax inside the graph
-  │            asr.rs      Parakeet TDT, greedy decoding
+recognition         mel.rs           NeMo log-mel (80 or 128 bands, sparse filterbank)
+  │                 kitsune.rs       Kitsune CTC, argmax inside the graph
+  │                 asr.rs           Parakeet TDT / Haas JA, greedy decoding + word timestamps
+  │                 whisper.rs       Whisper batched ONNX + DTW word alignment
+  │                 cohere.rs        Cohere Transcribe 2.0 / Nano (fused MHA + GPU KV-cache IoBinding)
+  │                 ja_punct.rs      (optional) Japanese punctuation & sentence splitting for CTC/TDT
   ▼
 transcript per audio chapter (pipeline.rs: Engine)
   │
@@ -60,11 +63,14 @@ SRT / VTT  +  book match (share of the book's text that ended up in the subtitle
 | `audio.rs` | decoding to 16 kHz mono, in parallel chunks: AAC from MP4/MOV and MP3 (trimming LAME delay and priming, as ffmpeg does) with its own parser; FLAC, WAV, AIFF, CAF, Ogg Vorbis, ALAC, MKV/WebM through symphonia, chunks laid out by cumulative packet durations (by timestamps when the timescale is coarser than a sample, as in MKV); resampler on AVX2. The decoded book is kept as 16-bit samples (`Pcm`: 115 MB an hour instead of 230 MB as f32; SubPlz also hears 16-bit audio). Sound longer than 30 minutes goes to an unnamed temporary file (`Sink`, deleted when closed or when the process dies; it stays in memory if no file can be made): the decoders write their pieces at positions, packets are read from the source as needed, ffmpeg's output is converted block by block, and recognition reads the chunks back. RAM then does not grow with the length of a book: 1.0 GB at most on a 7.5 h book on the CPU, 3.3 GB before. The VAD features are made a group of 30000-frame chunks at a time, not for the whole file |
 | `whisper.rs` | Whisper (whisper-ja-anime-v0.3) on ONNX Runtime, as batched faster-whisper with word-level timestamps (the way SubPlz runs it): VAD segments are packed into 30 s windows (silence between them zeroed), the encoder runs in batches, greedy decoding with timestamps following Whisper's rules (the model was trained on subtitles and closes every line with a timestamp — usually one character's line, even without punctuation; these boundaries become cue boundaries, and SubPlz's `shift_align` is disabled for Whisper), a limit on length by speech duration, cutting of repeats; then one decoder pass over the text, cross-attention weights of the alignment heads → normalization, median filter, DTW over speech frames only (as `find_alignment` / CTranslate2 `align` with stable-ts silence suppression). Cues are built from words: end of sentence, a pause between VAD segments, and for long ones a comma or a space (song lyrics). The graphs are prepared by `tools/whisper_onnx.py` from an optimum export; there are two of them instead of three or four: the encoder with attention fused into `MultiHeadAttention` (memory-efficient attention on CUDA: 1.8× faster and no 1500×1500 matrices in memory), outputting fp16 cross-attention caches at once; one decoder (decoder_with_past with an expanded length — it was 1 when traced) runs the prompt, every step and the alignment pass, with decoder weights loaded into memory once. A batch is 8 windows (+3.3 GB of VRAM, ~270× on an RTX 4070; SubPlz with CTranslate2 on the same series: +3.9 GB). KV caches live on the GPU (IoBinding); CUDA arenas grow in powers of two and are shrunk periodically, otherwise the tensors that grow with each step leak |
 | `ffmpeg.rs` | fallback for what symphonia lacks (Opus, AC-3, DTS, WMA, AVI, FLV, MPEG-TS): ffmpeg from `SUBTHX_FFMPEG`, next to the exe, or from PATH; long files are split into parallel processes with `-ss`, and the parts are joined by overlap correlation (`-ss` accuracy in AVI is tens of ms) |
-| `vad.rs` | FireRedVAD as a whole: fbank, CMVN, ONNX model, postprocessing; creation of ONNX sessions for a device (`session_with`) |
-| `mel.rs` | NeMo log-mel features; the filterbank is loaded from `nemo*_fbanks.npy` |
-| `kitsune.rs` | Kitsune (HF ParakeetForCTC): batches by length, mel in a separate thread, CTC decoding |
-| `asr.rs` | Parakeet TDT: encoder + decoder/joint, greedy batched decoder as in SubPlz |
-| `pipeline.rs` | `Engine`: models loaded once, `transcribe_with` with progress and cancellation; model catalog `CATALOG` |
+| `vad.rs` | FireRedVAD: fbank, CMVN, ONNX model, streaming block inference (`probs_frames`) and `PostConfig::process_settled`; ONNX session creation (`session_with`) |
+| `pyannote_vad.rs` | Default speaker-aware VAD: split `sincnet` + `bilstm` ONNX graphs with incremental window inference (`infer_windows`) and safe-frontier stitching (`stitch_windows`) |
+| `mel.rs` | NeMo log-mel features with sparse filterbank (`nemo*_fbanks.npy`) |
+| `kitsune.rs` | Kitsune (HF ParakeetForCTC): batches by length, mel in a separate thread, CTC decoding + token timestamps |
+| `asr.rs` | Parakeet TDT & Haas JA: encoder + decoder/joint, greedy batched decoder + word-level timestamps (CJK/kana splitting and `<0xXX>` byte fallback) |
+| `cohere.rs` | Cohere Transcribe 2.0 / 2.0 Nano: Conformer encoder + fp16 fused-MHA decoder with GPU KV-cache IoBinding and duration-budgeted dynamic batching (`tools/export_cohere.py`) |
+| `ja_punct.rs` | Japanese punctuation restoration & sentence-boundary cue splitting for Kitsune / Haas / Parakeet JA (`--gen` mode; skipped for audiobook `sync`) |
+| `pipeline.rs` | `Engine`: models loaded once, streaming `decode \|\| VAD + ASR + ja-punct` (`SUBTHX_STREAMING=0` to disable), progress & cancellation, model catalog `CATALOG` |
 | `epub.rs`, `html.rs` | reading EPUB as SubPlz does (ebooklib + BeautifulSoup): chapters, headings, paragraphs |
 | `textsrc.rs` | text sources: epub, txt, subtitles; a port of pysbd for Japanese |
 | `lang.rs` | cleaning and normalizing text for matching: Japanese separately, other languages as English in SubPlz (lowercase) |
@@ -73,7 +79,7 @@ SRT / VTT  +  book match (share of the book's text that ended up in the subtitle
 | `sync.rs` | finding which book chapter each audio chapter starts at, and grouping into batches |
 | `shift.rs` | `shift_align`, SRT/VTT writing with time formatting as in Python |
 | `regroup.rs` | `--respect-grouping`: a port of `nc_align` (DP), 20× faster than the original |
-| `service.rs` | shared steps for the CLI and the server: file pairs, output names, `.subfail`, `sync`/`gen`, book match |
+| `service.rs` | shared steps for the CLI and the server: file pairs, recursive folder scanning (`-r` / `collect_dirs`, paired per subfolder), output names, `.subfail`, `sync`/`gen`, book match |
 | `server.rs` | HTTP API, queue, worker, transcript cache, SSE, CORS |
 | `pyrepr.rs`, `npy.rs`, `fixture.rs` | reading SubPlz's cache (Python repr), `.npy`, test fixtures |
 
@@ -94,9 +100,13 @@ Peculiarities of SubPlz found along the way (for example, reading `.txt` as cp12
 | Model | Type | Languages | GPU | CPU |
 |---|---|---|---|---|
 | Kitsune 0.05B / 0.1B / 0.3B | CTC | ja | fp16, attention in fp32 (`mixed16b`) | int8 for MatMul |
+| Haas JA v1.0 | TDT | ja | fp16 encoder & decoder | int8dyn_mm |
+| Cohere Transcribe 2.0 / 2.0 Nano | Conformer enc-dec | 14 languages | fp16 fused MHA + GPU KV-cache IoBinding | — (CUDA export) |
 | Parakeet Ultra (v3) | TDT | 25 European | encoder fp16, decoder fp16 with argmax in the graph | encoder int8, decoder fp32 |
 | Parakeet Redux (v3) | TDT | 25 European | ternary weights in 4 bits, fp16 graph | encoder w2a8, decoder fp32 |
+| Pyannote VAD | SincNet + BiLSTM | any | fp16 (CUDA) | fp32 (CPU / DirectML) |
 | FireRedVAD | DFSMN | any | fp16 | fp32 |
+| `ja-punct` | BERT/DeBERTa | ja | fp16 | fp32 |
 
 Everything runs on ONNX Runtime (`ort`): CUDA, DirectML or CPU. CUDA needs the CUDA 13 and cuDNN 9 DLLs. They come from `<models>/cuda` (the "Download" button in the app's settings: the nvidia-cublas, nvidia-cudnn-cu13 and nvidia-cuda-nvrtc wheels from PyPI, about 0.9 GB, checked against the sha256 in the PyPI JSON; only the DLLs are kept; `src/cuda.rs`), or from `--cuda-dir` / the folder setting, or from PATH. Models: the model menu shows a download button next to the ones not yet downloaded. Files come from the subthx organization's repositories on HF (`src/model_dl.rs`): each repository mirrors part of the `models/` folder, `manifest.json` gives sizes and sha256, and each file is verified before it gets its final name. The VAD (firered-vad-onnx) is downloaded with the model. Encoders on CUDA run with TF32: without it cuDNN does not find fast convolution plans.
 
@@ -149,7 +159,7 @@ One hour of an English podcast (This American Life, WER against the transcript):
 ### How to add a model
 
 1. An entry in `CATALOG` with its languages.
-2. A variant in `AsrModel` and the recognition implementation in `Engine` (Whisper and Moonshine have their own decoding; VAD, audio decoding and the server are shared).
+2. A variant in `AsrModel` and the recognition implementation in `Engine` (Whisper and Cohere have their own decoding; VAD, audio decoding and the server are shared).
 3. The file choice for a device (`kitsune_file`) and the size on disk (`model_size`).
 4. For a new language: text cleaning in `lang.rs` and sentence splitting in `textsrc.rs`.
 
@@ -187,7 +197,7 @@ app/
 
 ```bash
 cargo build --release                 # CLI and server: target/release/subthx.exe
-cargo test --release                  # tests; many need the books in E:\audiobooks and the CUDA DLLs in PATH
+cargo test --release                  # unit tests + integration tests (fixture tests skip when external data is absent)
 cd app && npm install && npx tauri build --no-bundle   # app: target/release/subthx-app.exe
 ```
 
