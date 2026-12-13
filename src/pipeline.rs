@@ -508,6 +508,57 @@ impl Engine {
         self.transcribe_with(audio, chapters, &mut |_, _| Ok(()))
     }
 
+    /// Run ASR (plus optional word timestamps or `ja-punct`) on one block of chunks.
+    fn run_asr_block(
+        &mut self,
+        wav: &crate::audio::Pcm,
+        chunks: &[Chunk],
+        on_batch: &mut dyn FnMut(usize) -> Result<(), String>,
+    ) -> Result<Vec<(usize, usize, String)>, String> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let with_chunks = |texts: Vec<String>| -> Vec<(usize, usize, String)> {
+            chunks.iter().zip(texts).map(|(c, t)| (c.start, c.end, t)).collect()
+        };
+        match &mut self.asr {
+            Asr::Parakeet(m) => {
+                if self.word_timestamps {
+                    Ok(m
+                        .transcribe_words_with(wav, chunks, self.batch_size, on_batch)?
+                        .into_iter()
+                        .flat_map(|words| words.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
+                        .collect())
+                } else if let Some(punct) = &mut self.ja_punct {
+                    let per_chunk = m.transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?;
+                    punct.split_chunks(chunks, &per_chunk)
+                } else {
+                    Ok(with_chunks(m.transcribe_with(wav, chunks, self.batch_size, on_batch)?))
+                }
+            }
+            Asr::Kitsune(m) => {
+                if self.word_timestamps {
+                    Ok(m
+                        .transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?
+                        .into_iter()
+                        .flat_map(|toks| toks.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
+                        .collect())
+                } else if let Some(punct) = &mut self.ja_punct {
+                    let per_chunk = m.transcribe_tokens_with(wav, chunks, self.batch_size, on_batch)?;
+                    punct.split_chunks(chunks, &per_chunk)
+                } else {
+                    Ok(with_chunks(m.transcribe_with(wav, chunks, self.batch_size, on_batch)?))
+                }
+            }
+            // an encoder-decoder: windows of 30 s, far heavier per item
+            Asr::Whisper(m) => Ok(m
+                .transcribe_with(wav, chunks, whisper_batch(self.batch_size, self.device), on_batch)?
+                .into_iter()
+                .map(|u| (u.start, u.end, u.text))
+                .collect()),
+        }
+    }
+
     /// [`Engine::transcribe`] reporting `progress(stage, fraction)`; an error
     /// from it (e.g. a cancelled job) stops the run between steps.
     pub fn transcribe_with(
@@ -519,75 +570,243 @@ impl Engine {
         let mut tm = Timings::default();
 
         progress(Stage::Decode, 0.0)?;
-        let t = Instant::now();
         let wanted: Vec<&str> = match &self.language {
             Some(l) => vec![l.as_str()],
             None => self.languages.to_vec(),
         };
-        let wav = crate::audio::decode_pcm_for(audio, &wanted)?;
-        tm.decode = t.elapsed().as_secs_f64();
-        tm.audio_seconds = wav.len() as f64 / 16000.0;
 
-        progress(Stage::Vad, 0.0)?;
-        let t = Instant::now();
-        let chunks: Vec<Chunk> = match &mut self.vad {
-            Vad::Pyannote(py) => py.segment(&wav)?,
-            Vad::FireRed { cmvn, fbank, model } => {
-                let probs = model.probs_audio(&wav, fbank, cmvn)?;
-                let decisions = vad::PostConfig::default().process(&probs);
-                vad::segments_samples(&decisions, wav.len())
-                    .into_iter()
-                    .map(|(start, end)| Chunk {
-                        start,
-                        end: end.min(wav.len()),
-                    })
-                    .filter(|c| c.end > c.start)
-                    .collect()
-            }
-        };
-        tm.vad = t.elapsed().as_secs_f64();
-        tm.chunks = chunks.len();
+        let streaming = std::env::var("SUBTHX_STREAMING").as_deref() != Ok("0");
+        let utterances = if !streaming {
+            let t = Instant::now();
+            let wav = crate::audio::decode_pcm_for(audio, &wanted)?;
+            tm.decode = t.elapsed().as_secs_f64();
+            tm.audio_seconds = wav.len() as f64 / 16000.0;
 
-        progress(Stage::Asr, 0.0)?;
-        let t = Instant::now();
-        let n = chunks.len().max(1) as f64;
-        let mut on_batch = |done: usize| progress(Stage::Asr, done as f64 / n);
-        let with_chunks = |texts: Vec<String>| -> Vec<(usize, usize, String)> { chunks.iter().zip(texts).map(|(c, t)| (c.start, c.end, t)).collect() };
-        let utterances = match &mut self.asr {
-            Asr::Parakeet(m) => {
-                if self.word_timestamps {
-                    m.transcribe_words_with(&wav, &chunks, self.batch_size, &mut on_batch)?
+            progress(Stage::Vad, 0.0)?;
+            let t = Instant::now();
+            let chunks: Vec<Chunk> = match &mut self.vad {
+                Vad::Pyannote(py) => py.segment(&wav)?,
+                Vad::FireRed { cmvn, fbank, model } => {
+                    let probs = model.probs_audio(&wav, fbank, cmvn)?;
+                    let decisions = vad::PostConfig::default().process(&probs);
+                    vad::segments_samples(&decisions, wav.len())
                         .into_iter()
-                        .flat_map(|words| words.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
+                        .map(|(start, end)| Chunk {
+                            start,
+                            end: end.min(wav.len()),
+                        })
+                        .filter(|c| c.end > c.start)
                         .collect()
-                } else if let Some(punct) = &mut self.ja_punct {
-                    let per_chunk = m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?;
-                    punct.split_chunks(&chunks, &per_chunk)?
-                } else {
-                    with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?)
+                }
+            };
+            tm.vad = t.elapsed().as_secs_f64();
+            tm.chunks = chunks.len();
+
+            progress(Stage::Asr, 0.0)?;
+            let t = Instant::now();
+            let n = chunks.len().max(1) as f64;
+            let mut on_batch = |done: usize| progress(Stage::Asr, done as f64 / n);
+            let utts = self.run_asr_block(&wav, &chunks, &mut on_batch)?;
+            tm.asr = t.elapsed().as_secs_f64();
+            utts
+        } else {
+            let dec = crate::audio::decode_streaming(audio, &wanted)?;
+            let mut utts: Vec<(usize, usize, String)> = Vec::new();
+            let mut emitted_chunks = 0usize;
+            let mut n_samples: usize;
+            let mut reported_vad = false;
+            let mut reported_asr = false;
+
+            if matches!(self.vad, Vad::Pyannote(_)) {
+                use crate::pyannote_vad::{PyannoteVad, STEP_SAMPLES, STREAM_BLOCK_WINS, WIN_SAMPLES};
+                let mut windows: Vec<(f64, Vec<u8>)> = Vec::new();
+                let mut f_step = 0.0f64;
+                let mut next_win = 0usize;
+
+                loop {
+                    let target_win = next_win + STREAM_BLOCK_WINS;
+                    let want_samp = (target_win - 1) * STEP_SAMPLES + WIN_SAMPLES;
+                    let t_wait = Instant::now();
+                    let (ready, done) = dec.sink.wait_ready(want_samp)?;
+                    tm.decode += t_wait.elapsed().as_secs_f64();
+                    n_samples = ready;
+                    let pcm = crate::audio::Pcm::live(dec.sink.clone(), ready);
+
+                    let mut starts = Vec::new();
+                    if done {
+                        if ready >= 800 && (next_win == 0 || (next_win - 1) * STEP_SAMPLES + WIN_SAMPLES < ready) {
+                            let mut st = next_win * STEP_SAMPLES;
+                            while st < ready {
+                                starts.push(st);
+                                next_win += 1;
+                                if st + WIN_SAMPLES >= ready {
+                                    break;
+                                }
+                                st += STEP_SAMPLES;
+                            }
+                        }
+                    } else {
+                        while next_win * STEP_SAMPLES + WIN_SAMPLES <= ready {
+                            starts.push(next_win * STEP_SAMPLES);
+                            next_win += 1;
+                        }
+                    }
+
+                    if !starts.is_empty() || done {
+                        if !reported_vad {
+                            progress(Stage::Vad, 0.0)?;
+                            reported_vad = true;
+                        }
+                        let t_vad = Instant::now();
+                        if !starts.is_empty() {
+                            if let Vad::Pyannote(py) = &mut self.vad {
+                                let (new_wins, fs) = py.infer_windows(&pcm, &starts)?;
+                                if fs > 0.0 {
+                                    f_step = fs;
+                                }
+                                windows.extend(new_wins);
+                            }
+                        }
+                        let new_chunks: Vec<Chunk> = if !windows.is_empty() && f_step > 0.0 {
+                            let partial = PyannoteVad::stitch_windows(&windows, f_step, ready, done);
+                            if done {
+                                partial.into_iter().skip(emitted_chunks).collect()
+                            } else {
+                                let safe_end = (((windows.last().unwrap().0 + 8.5).max(0.0)) * 16000.0) as usize;
+                                partial
+                                    .into_iter()
+                                    .skip(emitted_chunks)
+                                    .take_while(|c| c.end <= safe_end)
+                                    .collect()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        tm.vad += t_vad.elapsed().as_secs_f64();
+
+                        if !new_chunks.is_empty() {
+                            if !reported_asr {
+                                progress(Stage::Asr, 0.0)?;
+                                reported_asr = true;
+                            }
+                            let block_base = emitted_chunks;
+                            emitted_chunks += new_chunks.len();
+                            let denom = emitted_chunks.max(1) as f64;
+                            let t_asr = Instant::now();
+                            let mut on_batch = |b_done: usize| {
+                                let frac = if done {
+                                    (block_base + b_done) as f64 / denom
+                                } else {
+                                    ((block_base + b_done) as f64 / denom).min(0.95)
+                                };
+                                progress(Stage::Asr, frac)
+                            };
+                            let block_utts = self.run_asr_block(&pcm, &new_chunks, &mut on_batch)?;
+                            utts.extend(block_utts);
+                            tm.asr += t_asr.elapsed().as_secs_f64();
+                        }
+                    }
+
+                    if done {
+                        break;
+                    }
+                }
+            } else {
+                let cfg = vad::PostConfig::default();
+                let mut probs: Vec<f32> = Vec::new();
+                let mut vad_frames = 0usize;
+
+                loop {
+                    let want_frames = vad_frames + vad::BLOCK_FRAMES;
+                    let want_samp = vad::frames_samples(want_frames);
+                    let t_wait = Instant::now();
+                    let (ready, done) = dec.sink.wait_ready(want_samp)?;
+                    tm.decode += t_wait.elapsed().as_secs_f64();
+                    n_samples = ready;
+                    let pcm = crate::audio::Pcm::live(dec.sink.clone(), ready);
+
+                    let avail_frames = vad::Fbank::num_frames(ready);
+                    let f1 = if done {
+                        avail_frames
+                    } else {
+                        (avail_frames / vad::MODEL_CHUNK) * vad::MODEL_CHUNK
+                    };
+
+                    if f1 > vad_frames || done {
+                        if !reported_vad {
+                            progress(Stage::Vad, 0.0)?;
+                            reported_vad = true;
+                        }
+                        let t_vad = Instant::now();
+                        if f1 > vad_frames {
+                            if let Vad::FireRed { cmvn, fbank, model } = &mut self.vad {
+                                probs.extend(model.probs_frames(&pcm, fbank, cmvn, vad_frames, f1)?);
+                                vad_frames = f1;
+                            }
+                        }
+                        let new_chunks: Vec<Chunk> = if probs.is_empty() {
+                            Vec::new()
+                        } else if done {
+                            let decisions = cfg.process(&probs);
+                            vad::segments_samples(&decisions, ready)
+                                .into_iter()
+                                .map(|(start, end)| Chunk {
+                                    start,
+                                    end: end.min(ready),
+                                })
+                                .filter(|c| c.end > c.start)
+                                .skip(emitted_chunks)
+                                .collect()
+                        } else {
+                            let (decisions, settled_f) = cfg.process_settled(&probs);
+                            let cut_samp = (vad::round3(settled_f as f64 * vad::FRAME_SHIFT_S) * vad::SAMPLE_RATE as f64) as usize;
+                            vad::segments_samples(&decisions, ready)
+                                .into_iter()
+                                .map(|(start, end)| Chunk {
+                                    start,
+                                    end: end.min(ready),
+                                })
+                                .filter(|c| c.end > c.start)
+                                .skip(emitted_chunks)
+                                .take_while(|c| c.end <= cut_samp)
+                                .collect()
+                        };
+                        tm.vad += t_vad.elapsed().as_secs_f64();
+
+                        if !new_chunks.is_empty() {
+                            if !reported_asr {
+                                progress(Stage::Asr, 0.0)?;
+                                reported_asr = true;
+                            }
+                            let block_base = emitted_chunks;
+                            emitted_chunks += new_chunks.len();
+                            let denom = emitted_chunks.max(1) as f64;
+                            let t_asr = Instant::now();
+                            let mut on_batch = |b_done: usize| {
+                                let frac = if done {
+                                    (block_base + b_done) as f64 / denom
+                                } else {
+                                    ((block_base + b_done) as f64 / denom).min(0.95)
+                                };
+                                progress(Stage::Asr, frac)
+                            };
+                            let block_utts = self.run_asr_block(&pcm, &new_chunks, &mut on_batch)?;
+                            utts.extend(block_utts);
+                            tm.asr += t_asr.elapsed().as_secs_f64();
+                        }
+                    }
+
+                    if done {
+                        break;
+                    }
                 }
             }
-            Asr::Kitsune(m) => {
-                if self.word_timestamps {
-                    m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?
-                        .into_iter()
-                        .flat_map(|toks| toks.into_iter().map(|w| (w.start_sample, w.end_sample, w.text)))
-                        .collect()
-                } else if let Some(punct) = &mut self.ja_punct {
-                    let per_chunk = m.transcribe_tokens_with(&wav, &chunks, self.batch_size, &mut on_batch)?;
-                    punct.split_chunks(&chunks, &per_chunk)?
-                } else {
-                    with_chunks(m.transcribe_with(&wav, &chunks, self.batch_size, &mut on_batch)?)
-                }
-            }
-            // an encoder-decoder: windows of 30 s, far heavier per item
-            Asr::Whisper(m) => m
-                .transcribe_with(&wav, &chunks, whisper_batch(self.batch_size, self.device), &mut on_batch)?
-                .into_iter()
-                .map(|u| (u.start, u.end, u.text))
-                .collect(),
+
+            dec.finish()?;
+            tm.chunks = emitted_chunks;
+            tm.audio_seconds = n_samples as f64 / 16000.0;
+            utts
         };
-        tm.asr = t.elapsed().as_secs_f64();
         if std::env::var_os("SUBTHX_PROFILE").is_some() {
             if let Asr::Parakeet(m) = &self.asr {
                 let p = m.profile;

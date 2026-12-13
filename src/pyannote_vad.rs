@@ -14,8 +14,10 @@ use std::path::Path;
 
 /// Powerset class -> active speakers bitmask (0=silence, 1=S1, 2=S2, 4=S3, overlaps=OR).
 const CLASS_MASK: [u8; 7] = [0, 1, 2, 4, 3, 5, 6];
-const WIN_SAMPLES: usize = 160_000; // 10.0s at 16 kHz
-const STEP_SAMPLES: usize = 144_000; // 9.0s (1.0s overlap)
+pub const WIN_SAMPLES: usize = 160_000; // 10.0s at 16 kHz
+pub const STEP_SAMPLES: usize = 144_000; // 9.0s (1.0s overlap)
+/// Windows per streaming block (~9.6 min, divisible by sinc_batch 8/16/32).
+pub const STREAM_BLOCK_WINS: usize = 64;
 const SINCNET_OUT_NAME: &str = "/sincnet/LeakyRelu_2_output_0";
 
 pub struct PyannoteVad {
@@ -83,7 +85,22 @@ impl PyannoteVad {
             }
             st += STEP_SAMPLES;
         }
+        let (windows, f_step) = self.infer_windows(wav, &starts)?;
+        if windows.is_empty() || f_step <= 0.0 {
+            return Ok(Vec::new());
+        }
+        Ok(Self::stitch_windows(&windows, f_step, total_samp, true))
+    }
+
+    /// Run SincNet + BiLSTM on the given window start sample offsets (each window
+    /// covers `s0 .. min(s0 + WIN_SAMPLES, wav.len())`). Independent per window, so
+    /// streaming block-by-block produces identical logits to whole-file inference.
+    pub fn infer_windows(&mut self, wav: &Pcm, starts: &[usize]) -> Result<(Vec<(f64, Vec<u8>)>, f64), String> {
         let n_win = starts.len();
+        if n_win == 0 {
+            return Ok((Vec::new(), 0.0));
+        }
+        let total_samp = wav.len();
 
         // Stage 1: SincNet in small mini-batches -> [n_win, 60, T_frames]
         let mut sinc_buf = vec![0f32; self.sinc_batch.min(n_win) * WIN_SAMPLES];
@@ -115,7 +132,7 @@ impl PyannoteVad {
         }
 
         if feat_t == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0.0));
         }
 
         // Stage 2: BiLSTM + Linear in large batches -> per-window powerset classes
@@ -165,9 +182,20 @@ impl PyannoteVad {
             }
             wi_base += b;
         }
+        Ok((windows, f_step))
+    }
 
-        // Stage 3: Stitch center [0.5s .. 9.5s] of each 10s window, bridge short same-speaker silences,
-        // split on silence or confirmed speaker changes (>= 0.50s), and apply asymmetric padding (-0.25s / +0.15s).
+    /// Stage 3: Stitch center `[0.5s .. 9.5s]` of each 10s window, bridge short
+    /// same-speaker silences, split on silence or confirmed speaker changes (`>= 0.50s`),
+    /// and apply asymmetric padding (`-0.25s / +0.15s`).
+    ///
+    /// When `is_final` is false, the last window is also capped at `9.5s` so every
+    /// chunk ending at `<= (last_window_start + 8.5s) * 16000` is identical to the
+    /// whole-file output.
+    pub fn stitch_windows(windows: &[(f64, Vec<u8>)], f_step: f64, total_samp: usize, is_final: bool) -> Vec<Chunk> {
+        if windows.is_empty() || f_step <= 0.0 || total_samp < 800 {
+            return Vec::new();
+        }
         let min_turn_s = 0.50;
         let bridge_same_s = 0.35;
         let min_dur = 0.15;
@@ -198,7 +226,11 @@ impl PyannoteVad {
                 k = j;
             }
             let lo_f = if wi == 0 { 0 } else { lo_f_mid };
-            let hi_f = if wi + 1 == windows.len() { sm.len() } else { hi_f_mid.min(sm.len()) };
+            let hi_f = if is_final && wi + 1 == windows.len() {
+                sm.len()
+            } else {
+                hi_f_mid.min(sm.len())
+            };
             let mut last_m = 0u8;
             let mut last_f: isize = -9999;
             for lf in lo_f..hi_f {
@@ -277,14 +309,66 @@ impl PyannoteVad {
             padded.push((s, e));
         }
 
-        let chunks: Vec<Chunk> = padded
+        padded
             .into_iter()
             .map(|(s, e)| Chunk {
                 start: ((s * 16000.0) as usize).min(total_samp),
                 end: ((e * 16000.0) as usize).min(total_samp),
             })
             .filter(|c| c.end > c.start + 800)
-            .collect();
-        Ok(chunks)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_stitch_matches_full() {
+        // Synthetic 30 windows (271s) with random speaker classes & silences
+        let f_step = 10.0 / 589.0;
+        let nf = 589usize;
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut windows = Vec::new();
+        for wi in 0..30usize {
+            let mut cls = Vec::with_capacity(nf);
+            while cls.len() < nf {
+                let len = (1 + rnd() % 80) as usize;
+                let c = (rnd() % 7) as u8;
+                for _ in 0..len.min(nf - cls.len()) {
+                    cls.push(c);
+                }
+            }
+            windows.push(((wi * STEP_SAMPLES) as f64 / 16000.0, cls));
+        }
+        let total_samp = (29 * STEP_SAMPLES) + WIN_SAMPLES;
+        let full = PyannoteVad::stitch_windows(&windows, f_step, total_samp, true);
+
+        let mut emitted: Vec<Chunk> = Vec::new();
+        for k in (4..windows.len()).step_by(3) {
+            let ready = ((k - 1) * STEP_SAMPLES) + WIN_SAMPLES;
+            let partial = PyannoteVad::stitch_windows(&windows[..k], f_step, ready, false);
+            let safe_end = (((windows[k - 1].0 + 8.5).max(0.0)) * 16000.0) as usize;
+            let newly: Vec<Chunk> = partial
+                .into_iter()
+                .skip(emitted.len())
+                .take_while(|c| c.end <= safe_end)
+                .collect();
+            emitted.extend(newly);
+        }
+        let tail = PyannoteVad::stitch_windows(&windows, f_step, total_samp, true);
+        emitted.extend(tail.into_iter().skip(emitted.len()));
+
+        assert_eq!(emitted.len(), full.len(), "chunk count mismatch");
+        for (i, (a, b)) in emitted.iter().zip(full.iter()).enumerate() {
+            assert_eq!((a.start, a.end), (b.start, b.end), "chunk {i} mismatch");
+        }
     }
 }

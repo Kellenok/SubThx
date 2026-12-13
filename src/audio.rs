@@ -60,7 +60,9 @@ fn io(e: std::io::Error) -> String {
 
 enum Store {
     Mem(Vec<i16>),
-    File(std::fs::File),
+    File(std::sync::Arc<std::fs::File>),
+    /// A sink still being written by a background decoder thread (`0..len` is ready).
+    Live(std::sync::Arc<Sink>),
 }
 
 /// 16 kHz mono sound as 16-bit samples: what a book's decoding is kept as
@@ -82,6 +84,11 @@ impl Pcm {
 
     pub fn from_f32(x: &[f32]) -> Pcm {
         Pcm::from_vec(x.iter().map(|&v| quantize(v)).collect())
+    }
+
+    /// Read-only view of the first `len` ready samples in a streaming [`Sink`].
+    pub fn live(sink: std::sync::Arc<Sink>, len: usize) -> Pcm {
+        Pcm { store: Store::Live(sink), len }
     }
 
     pub fn len(&self) -> usize {
@@ -106,6 +113,7 @@ impl Pcm {
                     bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
                 }
             }
+            Store::Live(s) => s.read_i16(a, b),
         }
     }
 
@@ -136,6 +144,7 @@ impl Pcm {
                     bytes.chunks_exact(2).map(|c| dequantize(i16::from_le_bytes([c[0], c[1]]))).collect()
                 }
             }
+            Store::Live(s) => conv(&s.read_i16(a, b)),
         }
     }
 
@@ -161,10 +170,21 @@ impl Default for Pcm {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum SinkState {
+    Running,
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
 struct SinkInner {
     mem: Vec<i16>,
-    file: Option<std::fs::File>,
+    file: Option<std::sync::Arc<std::fs::File>>,
     len: usize,
+    /// contiguous prefix `0..ready` that has been written and is safe to read
+    ready: usize,
+    state: SinkState,
     /// in memory up to this many samples
     limit: usize,
 }
@@ -174,6 +194,7 @@ struct SinkInner {
 /// parallel decoders write their pieces at positions.
 pub struct Sink {
     inner: std::sync::Mutex<SinkInner>,
+    cond: std::sync::Condvar,
 }
 
 impl Default for Sink {
@@ -189,7 +210,17 @@ impl Sink {
 
     /// in memory up to `limit` samples, in a temporary file beyond
     pub fn with_limit(limit: usize) -> Sink {
-        Sink { inner: std::sync::Mutex::new(SinkInner { mem: Vec::new(), file: None, len: 0, limit }) }
+        Sink {
+            inner: std::sync::Mutex::new(SinkInner {
+                mem: Vec::new(),
+                file: None,
+                len: 0,
+                ready: 0,
+                state: SinkState::Running,
+                limit,
+            }),
+            cond: std::sync::Condvar::new(),
+        }
     }
 
     /// `len` samples of silence to write pieces into
@@ -217,7 +248,7 @@ impl Sink {
             off += bytes.len() as u64;
         }
         g.mem = Vec::new();
-        g.file = Some(f);
+        g.file = Some(std::sync::Arc::new(f));
         Ok(())
     }
 
@@ -258,18 +289,22 @@ impl Sink {
     }
 
     pub fn write_at(&self, pos: usize, data: &[i16]) -> Result<(), String> {
-        let mut g = self.inner.lock().unwrap();
-        Sink::grow(&mut g, pos + data.len())?;
-        match &g.file {
-            Some(f) => {
-                let bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
-                write_at(f, pos as u64 * 2, &bytes).map_err(io)
+        let file = {
+            let mut g = self.inner.lock().unwrap();
+            Sink::grow(&mut g, pos + data.len())?;
+            match &g.file {
+                Some(f) => Some(f.clone()),
+                None => {
+                    g.mem[pos..pos + data.len()].copy_from_slice(data);
+                    None
+                }
             }
-            None => {
-                g.mem[pos..pos + data.len()].copy_from_slice(data);
-                Ok(())
-            }
+        };
+        if let Some(f) = file {
+            let bytes: Vec<u8> = data.iter().flat_map(|s| s.to_le_bytes()).collect();
+            write_at(&f, pos as u64 * 2, &bytes).map_err(io)?;
         }
+        Ok(())
     }
 
     /// after the last sample
@@ -284,6 +319,83 @@ impl Sink {
             Some(f) => Pcm { store: Store::File(f), len: g.len },
             None => Pcm { len: g.len, store: Store::Mem(g.mem) },
         })
+    }
+
+    /// Advance the ready prefix and wake any waiting reader.
+    pub fn set_ready(&self, n: usize) {
+        let mut g = self.inner.lock().unwrap();
+        if n > g.ready {
+            g.ready = n.min(g.len);
+            self.cond.notify_all();
+        }
+    }
+
+    pub fn finish_ok(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.ready = g.len;
+        if g.state == SinkState::Running {
+            g.state = SinkState::Done;
+        }
+        self.cond.notify_all();
+    }
+
+    pub fn finish_err(&self, err: String) {
+        let mut g = self.inner.lock().unwrap();
+        if g.state == SinkState::Running {
+            g.state = SinkState::Failed(err);
+        }
+        self.cond.notify_all();
+    }
+
+    pub fn cancel(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.state = SinkState::Cancelled;
+        self.cond.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.lock().unwrap().state == SinkState::Cancelled
+    }
+
+    /// Wait until at least `want` samples are ready or decoding finishes.
+    /// Returns `(ready_samples, is_done)`.
+    pub fn wait_ready(&self, want: usize) -> Result<(usize, bool), String> {
+        let mut g = self.inner.lock().unwrap();
+        loop {
+            match &g.state {
+                SinkState::Failed(e) => return Err(e.clone()),
+                SinkState::Cancelled => return Err("cancelled".into()),
+                SinkState::Done => return Ok((g.len, true)),
+                SinkState::Running if g.ready >= want => return Ok((g.ready, false)),
+                SinkState::Running => {
+                    g = self.cond.wait(g).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Read `a..b` from the ready prefix of this sink.
+    fn read_i16(&self, a: usize, b: usize) -> Vec<i16> {
+        let (file, a, b) = {
+            let g = self.inner.lock().unwrap();
+            let b = b.min(g.len);
+            let a = a.min(b);
+            if a == b {
+                return Vec::new();
+            }
+            match &g.file {
+                Some(f) => (Some(f.clone()), a, b),
+                None => return g.mem[a..b].to_vec(),
+            }
+        };
+        let f = file.unwrap();
+        let mut bytes = vec![0u8; (b - a) * 2];
+        read_at(&f, a as u64 * 2, &mut bytes).expect("temporary audio file");
+        if bytes.len() > 1 << 20 {
+            bytes.par_chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+        } else {
+            bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect()
+        }
     }
 }
 
@@ -623,6 +735,12 @@ impl symphonia::core::io::MediaSource for ReadAhead {
 /// whole audiobook does not fit in memory twice); each batch is decoded in
 /// parallel chunks with pre-roll and placed by the packets' timestamps.
 fn decode_any(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
+    let out = Sink::new();
+    decode_any_into(path, langs, &out)?;
+    out.finish()
+}
+
+fn decode_any_into(path: &Path, langs: &[&str], out: &Sink) -> Result<(), String> {
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::FormatOptions;
     use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
@@ -670,7 +788,6 @@ fn decode_any(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
         pos: i64,
         packet: Packet,
     }
-    let out = Sink::new();
     let mut pending: Vec<Pkt> = Vec::new();
     // index in `pending` of the first packet not yet output (earlier ones are pre-roll)
     let mut first = 0usize;
@@ -777,6 +894,9 @@ fn decode_any(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
             .collect::<Result<_, String>>()?;
         // place by position: a gap in the timestamps stays silent
         for (piece, &(p0, _)) in pieces.into_iter().zip(&chunks) {
+            if out.is_cancelled() {
+                return Err("cancelled".into());
+            }
             let o0 = out_pos(pending[p0].pos);
             if out.len() < o0 {
                 out.resize(o0)?;
@@ -784,6 +904,7 @@ fn decode_any(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
             out.truncate(o0)?;
             out.extend(&piece)?;
         }
+        out.set_ready(out.len());
         let done = chunks.last().unwrap().1;
         // keep the pre-roll of what comes next
         let keep_from = done.saturating_sub(PRE);
@@ -796,7 +917,7 @@ fn decode_any(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
     if out.is_empty() {
         return Err("no audio decoded".into());
     }
-    out.finish()
+    Ok(())
 }
 
 /// ISO 639-2 codes (both forms) of the ISO 639-1 languages we transcribe.
@@ -917,6 +1038,115 @@ pub fn decode_pcm_for(path: &Path, langs: &[&str]) -> Result<Pcm, String> {
     Err(format!("{}: {err} (installing ffmpeg adds Opus, AC-3, WMA, AVI and more)", path.display()))
 }
 
+/// Handle for a background streaming decode into a [`Sink`]. Cancels and joins
+/// the decoder thread on drop so errors or cancellations never leak threads.
+pub struct Decoding {
+    pub sink: std::sync::Arc<Sink>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Decoding {
+    pub fn finish(mut self) -> Result<(), String> {
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.sink.wait_ready(usize::MAX).map(|_| ())
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        self.sink.cancel();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn decode_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let threads = (cpus / 2).max(2);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("subthx-dec-{i}"))
+            .build()
+            .expect("decode thread pool")
+    })
+}
+
+/// Start decoding `path` on a background thread, progressively advancing
+/// `Decoding::sink`'s ready prefix so VAD and ASR can overlap with decoding.
+pub fn decode_streaming(path: &Path, langs: &[&str]) -> Result<Decoding, String> {
+    let mut head = [0u8; 8];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let n = f.read(&mut head).map_err(|e| e.to_string())?;
+        if n < 8 {
+            return Err(format!("{}: not an audio file", path.display()));
+        }
+    }
+    let avi = &head[..4] == b"RIFF" && {
+        let mut h = [0u8; 12];
+        std::fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut h)).is_ok() && &h[8..12] == b"AVI "
+    };
+    let sink = std::sync::Arc::new(Sink::new());
+    let sink_bg = sink.clone();
+    let path_bg = path.to_path_buf();
+    let langs_bg: Vec<String> = langs.iter().map(|s| (*s).to_string()).collect();
+
+    let handle = std::thread::spawn(move || {
+        let lang_refs: Vec<&str> = langs_bg.iter().map(|s| s.as_str()).collect();
+        let res = decode_pool().install(|| -> Result<(), String> {
+            let fast = if &head[4..8] == b"ftyp" {
+                Some(decode_mp4_aac_into(&path_bg, &sink_bg))
+            } else if crate::media::is_mp3(&head) {
+                Some(decode_mp3(&path_bg).and_then(|p| {
+                    sink_bg.extend(&p.to_i16())?;
+                    Ok(())
+                }))
+            } else {
+                None
+            };
+            let first_err = match fast {
+                Some(Ok(())) if !sink_bg.is_empty() => return Ok(()),
+                Some(Ok(())) => "fast decoder returned no audio".into(),
+                Some(Err(e)) => e,
+                None => String::new(),
+            };
+            if sink_bg.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            // Reset sink in case fast path wrote nothing / failed partway
+            let _ = sink_bg.truncate(0);
+            let err = match if avi { Err("AVI needs ffmpeg".to_string()) } else { decode_any_into(&path_bg, &lang_refs, &sink_bg) } {
+                Ok(()) if !sink_bg.is_empty() => return Ok(()),
+                Ok(()) if first_err.is_empty() => "decoder returned no audio".into(),
+                Ok(()) => format!("{first_err}; decoder returned no audio"),
+                Err(e) if first_err.is_empty() => e,
+                Err(e) => format!("{first_err}; {e}"),
+            };
+            if sink_bg.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            if crate::ffmpeg::ffmpeg().is_some() {
+                let pcm = crate::ffmpeg::decode_16k(&path_bg, &lang_refs).map_err(|e| format!("{}: {e}", path_bg.display()))?;
+                sink_bg.extend(&pcm)?;
+                return Ok(());
+            }
+            Err(format!("{}: {err} (installing ffmpeg adds Opus, AC-3, WMA, AVI and more)", path_bg.display()))
+        });
+        match res {
+            Ok(()) => sink_bg.finish_ok(),
+            Err(e) => sink_bg.finish_err(e),
+        }
+    });
+
+    Ok(Decoding { sink, handle: Some(handle) })
+}
+
 /// Read exactly `buf.len()` bytes at `off`, without moving a shared cursor.
 fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<()> {
     #[cfg(windows)]
@@ -962,6 +1192,12 @@ fn write_at(f: &std::fs::File, off: u64, buf: &[u8]) -> std::io::Result<()> {
 }
 
 fn decode_mp4_aac(path: &Path) -> Result<Pcm, String> {
+    let out = Sink::new();
+    decode_mp4_aac_into(path, &out)?;
+    out.finish()
+}
+
+fn decode_mp4_aac_into(path: &Path, out: &Sink) -> Result<(), String> {
     let info = crate::media::mp4_audio(path)?;
     // the packets are read as they are needed: a book is hundreds of MB
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
@@ -990,7 +1226,7 @@ fn decode_mp4_aac(path: &Path) -> Result<Pcm, String> {
         .with_sample_rate(info.sample_rate)
         .with_extra_data(info.asc.clone().into_boxed_slice());
 
-    let out = Sink::with_len(out_len)?;
+    out.resize(out_len)?;
     let chunks: Vec<(usize, usize)> = {
         let mut v = Vec::new();
         let mut p0 = 0;
@@ -1004,7 +1240,14 @@ fn decode_mp4_aac(path: &Path) -> Result<Pcm, String> {
         v
     };
 
-    chunks.into_par_iter().try_for_each(|(p0, len)| -> Result<(), String> {
+    // Process waves in chronological order so `out.set_ready` advances smoothly
+    // while keeping all CPU cores busy inside each wave.
+    let wave = rayon::current_num_threads().max(4);
+    for grp in chunks.chunks(wave) {
+        if out.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        grp.par_iter().try_for_each(|&(p0, len)| -> Result<(), String> {
         let mut dst = vec![0i16; len];
         let p1 = (p0 + chunk_packets).min(n_packets);
         let d0 = p0.saturating_sub(pre);
@@ -1064,7 +1307,10 @@ fn decode_mp4_aac(path: &Path) -> Result<Pcm, String> {
         RESAMPLE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         out.write_at(o0, &dst)
     })?;
-    out.finish()
+        let last = grp.last().unwrap();
+        out.set_ready(out_pos(last.0) + last.1);
+    }
+    Ok(())
 }
 
 /// MP3: frames are parsed sequentially by symphonia's MPEG reader, then decoded
