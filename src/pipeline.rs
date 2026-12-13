@@ -170,10 +170,10 @@ const WHISPER_LANGUAGES: &[&str] = &[
     "am", "yi", "lo", "uz", "fo", "ht", "ps", "tk", "nn", "mt", "sa", "lb", "my", "bo", "tl", "mg", "as", "tt", "ln", "ha", "ba", "su", "yue",
 ];
 
-/// TheStageAI/thewhisper-large-v3-turbo's languages.
+/// TheStageAI/thewhisper-large-v3-turbo (v3) languages.
 const THEWHISPER_LANGUAGES: &[&str] = &[
-    "en", "ar", "bg", "bn", "cs", "da", "de", "el", "es", "et", "fi", "fr", "hi", "hu", "id", "it", "lt", "lv", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "uk",
-    "vi",
+    "en", "ar", "bg", "bn", "cs", "da", "de", "el", "es", "et", "fa", "fi", "fr", "hi", "hr", "hu", "id", "it", "ja", "ko", "lt", "lv", "ms", "mt",
+    "nl", "no", "pl", "pt", "ro", "ru", "sk", "sl", "sv", "th", "tl", "tr", "uk", "vi", "zh",
 ];
 
 /// The 25 European languages of parakeet-tdt-0.6b-v3.

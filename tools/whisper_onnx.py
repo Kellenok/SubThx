@@ -65,12 +65,14 @@ def bypass_cast(g, cast, keep):
 
 
 # ---------------------------------------------------------------- encoder
+fopts = FusionOptions("bart")
+fopts.enable_attention = False
 opt = optimizer.optimize_model(
     os.path.join(onnx_dir, "encoder_model_fp16.onnx"),
     model_type="bart",
     num_heads=cfg["encoder_attention_heads"],
     hidden_size=d,
-    optimization_options=FusionOptions("bart"),
+    optimization_options=fopts,
     opt_level=0,
     use_gpu=True,
 )
