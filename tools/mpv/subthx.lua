@@ -408,8 +408,15 @@ local function probe_start_time_and_convert(mkv_path, t0, t1, gen)
         local actual_start = t0
         if p_status == 0 then
             local v = tonumber((p_out or ""):match("[%-%d%.]+"))
-            if v and v >= 0 and math.abs(v - t0) < 30 then
-                actual_start = v
+            if v then
+                -- mpv time-pos is (packet PTS - demuxer-start-time); compensate on HLS/TS streams
+                local dstart = mp.get_property_number("demuxer-start-time") or 0
+                local rel = v - dstart
+                if rel >= 0 and math.abs(rel - t0) < 15 then
+                    actual_start = rel
+                elseif v >= 0 and math.abs(v - t0) < 15 then
+                    actual_start = v
+                end
             end
         end
         run_async({
@@ -427,7 +434,7 @@ local function probe_start_time_and_convert(mkv_path, t0, t1, gen)
                 return
             end
             local winfo = utils.file_info(wav_path)
-            local min_bytes = math.max(16000, math.floor((t1 - t0) * 32000 * 0.6))
+            local min_bytes = 16000
             if f_status ~= 0 or not winfo or not winfo.size or winfo.size < min_bytes then
                 os.remove(wav_path)
                 -- Remember dump-cache failed on this stream so subsequent chunks skip it
@@ -499,14 +506,24 @@ local function resolve_ffmpeg_audio_input()
     return is_local_file(path) and abs_local_path(path) or path, false
 end
 
+local function is_live_hls(url_or_path)
+    if is_local_file(url_or_path) then return false end
+    local duration = mp.get_property_number("duration")
+    if not duration or duration <= 0 then return true end
+    if mp.get_property_bool("seekable") == false then return true end
+    local sfn = mp.get_property("stream-open-filename") or ""
+    if sfn:match("%.m3u8") or sfn:match("manifest%.googlevideo%.com") then return true end
+    if url_or_path and (url_or_path:match("%.m3u8") or url_or_path:match("manifest%.googlevideo%.com")) then return true end
+    return false
+end
+
 fallback_ffmpeg_extract = function(t0, t1, gen)
     local input_url, is_audio_only = resolve_ffmpeg_audio_input()
     if not input_url then
         state.busy = false
         return
     end
-    local duration = mp.get_property_number("duration")
-    local is_live_stream = (not is_local_file(input_url)) and (not duration or duration <= 0)
+    local is_live_stream = is_live_hls(input_url)
     local wav_path = track_temp("chunk_" .. gen .. "_" .. math.floor(t0) .. ".wav")
     local dur = math.max(1, t1 - t0)
     local args = { opts.ffmpeg, "-y", "-v", "error" }
@@ -583,20 +600,20 @@ local function extract_next_chunk()
     local pos = mp.get_property_number("time-pos")
     if not pos then return end
     local duration = mp.get_property_number("duration")
-    local is_live_stream = (not is_local_file(mp.get_property("path") or "")) and (not duration or duration <= 0)
+    local path = mp.get_property("path") or ""
+    local is_live_stream = is_live_hls(path)
 
     state.cursor = advance_past_done(math.max(state.cursor, pos))
-    if duration and duration > 0 and state.cursor >= duration - 0.5 then return end
+    if not is_live_stream and duration and duration > 0 and state.cursor >= duration - 0.5 then return end
     if (state.cursor - pos) >= opts.lookahead_sec then return end
 
     local t0 = state.cursor
     local step = is_live_stream and math.min(opts.chunk_sec, 10) or opts.chunk_sec
     local t1 = t0 + step
-    if duration and duration > 0 and t1 > duration then t1 = duration end
+    if not is_live_stream and duration and duration > 0 and t1 > duration then t1 = duration end
     if t1 - t0 < 1.0 then return end
 
     -- Wait for demuxer cache on network streams/torrents and live HLS streams (when dump-cache works)
-    local path = mp.get_property("path") or ""
     if not is_local_file(path) then
         local cache_end = mp.get_property_number("demuxer-cache-time")
         if not is_live_stream then
