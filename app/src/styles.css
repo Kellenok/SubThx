@@ -1402,6 +1402,9 @@ body:not(:has(.winctl:not([hidden]))) .bar-end {
 
 .model-menu {
   width: min(360px, calc(100vw - 32px));
+  max-height: min(360px, 60vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .model-row {

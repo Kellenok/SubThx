@@ -127,6 +127,8 @@ const MODEL_HINTS = {
   "kitsune-p0.3b": "m03",
   "parakeet-ja": "mParakeetJa",
   "haas-ja-v1.0": "mHaasJa",
+  "cohere-2.0-nano": "mCohereNano",
+  "cohere-2.0": "mCohere2",
   "parakeet-ultra": "mUltra",
   "parakeet-redux": "mRedux",
   "whisper-ja-anime-v0.3": "mWhisperAnime",
@@ -1112,7 +1114,8 @@ function modelRow(c) {
   let hint;
   if (downloading) hint = t("modelDownloading", pct);
   else if (dl?.error) hint = t("modelDownloadFailed", errorText(dl.error));
-  else if (!c.installed) hint = t("notInModels");
+  else if (!c.installed && c.downloadable) hint = c.hint || t("notInModels");
+  else if (!c.installed) hint = [c.hint, t("notInModels")].filter(Boolean).join(" · ");
   else hint = [c.hint, c.size ? fmtBytes(c.size) : null].filter(Boolean).join(" · ");
   const pick = h(
     "button.menu-item.model-pick",
