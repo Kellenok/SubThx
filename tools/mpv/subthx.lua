@@ -357,18 +357,16 @@ local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen, is_l
         local parsed = parse_srt(stdout)
         local offset = actual_start
         if is_live_fallback and #parsed > 0 then
-            -- Live ffmpeg capture took real-time seconds; if cues landed in the past
-            -- relative to current live time-pos, shift them to display right now.
+            -- If cues still landed in the past relative to current live time-pos, shift to now.
             local now_pos = mp.get_property_number("time-pos")
-            if now_pos and (actual_start + parsed[#parsed].stop) < (now_pos + 0.5) then
+            if now_pos and (actual_start + parsed[#parsed].stop) < (now_pos - 0.5) then
                 offset = now_pos - parsed[1].start
                 actual_end = now_pos
             end
         end
         local _, last_end = merge_cues(parsed, offset)
         if is_live_fallback then
-            local now_pos = mp.get_property_number("time-pos") or actual_end
-            state.cursor = math.max(state.cursor, now_pos)
+            state.cursor = math.max(state.cursor, last_end or actual_end)
             sync_subtitles()
             return
         end
@@ -549,8 +547,16 @@ fallback_ffmpeg_extract = function(t0, t1, gen)
             table.insert(args, "-headers"); table.insert(args, table.concat(hdrs, "\r\n") .. "\r\n")
         end
     end
+    local live_start = t0
     if is_live_stream then
-        -- Live HLS/broadcast streams start at the live edge; do not seek from 0
+        -- Live HLS/broadcast streams start at the live edge (which in mpv's timeline is
+        -- demuxer-cache-time, ~10-15s ahead of time-pos). Capture from the newest HLS segment
+        -- and anchor cue timestamps to demuxer-cache-time so they arrive BEFORE mpv plays them.
+        local cache_edge = mp.get_property_number("demuxer-cache-time")
+        if cache_edge and cache_edge > t0 then
+            live_start = math.max(t0, cache_edge - 2.0)
+        end
+        table.insert(args, "-live_start_index"); table.insert(args, "-1")
         table.insert(args, "-i"); table.insert(args, input_url)
         table.insert(args, "-t"); table.insert(args, string.format("%.3f", math.min(dur, 6)))
     else
@@ -588,7 +594,8 @@ fallback_ffmpeg_extract = function(t0, t1, gen)
             osd("audio extract failed: " .. (stderr or ""):sub(1, 80), 4)
             return
         end
-        transcribe_wav_chunk(wav_path, t0, t1, gen, is_live_stream)
+        local c_end = is_live_stream and (live_start + math.min(dur, 6)) or t1
+        transcribe_wav_chunk(wav_path, live_start, c_end, gen, is_live_stream)
     end)
 end
 
