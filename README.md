@@ -20,6 +20,7 @@ Works with `m4b`, `mp3`, `flac`, `ogg`, `opus`, `wav`, `mp4`, `mkv`, `webm` and 
 - **Desktop app** (`subthx-gui.exe`, Windows): drop files or a folder, files sort themselves into books/episodes, and models download right from the menu.
 - **CLI** (`subthx.exe`): `subthx sync` and `subthx gen` for scripts and batch jobs.
 - **HTTP server** (`subthx.exe serve`): keeps models loaded on `127.0.0.1:7865` and serves jobs over HTTP (OpenAPI reference at `/docs`).
+- **mpv plugin** (`tools/mpv/subthx.lua`): generate or retime subtitles (including live chunked transcription for torrents and streams) directly inside mpv via the local HTTP server.
 
 <p align="center"><img src="docs/screenshots/start.webp" alt="SubThx: empty window" width="700"></p>
 
@@ -40,7 +41,7 @@ subthx.exe sync "episode.mkv" "episode.ja.srt"
 
 # Generate subtitles from scratch (with optional word-level timestamps)
 subthx.exe gen "episode.mkv" --asr whisper-ja-anime-v0.3
-subthx.exe gen "episode.mkv" --asr haas-ja-v1.0 --word-timestamps
+subthx.exe gen "episode.mkv" --asr kanaria-v1.0 --word-timestamps
 
 # Run the local HTTP server
 subthx.exe serve --models models --device cuda
@@ -51,8 +52,8 @@ Run `subthx.exe sync --help` or `subthx.exe gen --help` for all options (`-d <fo
 ## Which model to pick
 
 - **Audiobook sync & subtitle retiming:** `kitsune-p0.05b` is more than enough and runs fast even on CPU.
-- **Generating Japanese subs (anime / YouTube / drama):** `whisper-ja-anime-v0.3` for top accuracy, or `haas-ja-v1.0` for a faster (~500x) Parakeet-TDT alternative.
-- **European languages:** `parakeet-ultra`, `parakeet-redux`, or `whisper-large-v3-turbo`.
+- **Generating Japanese subs (anime / YouTube / drama):** `whisper-ja-anime-v0.3` for top accuracy, `kanaria-v1.0` for ultra-fast (~1080x) and compact (540 MB) transcription, or `haas-ja-v1.5` for a strong Parakeet-TDT alternative.
+- **European & multilingual:** `whisper-thewhisper-large-v3-turbo`, `cohere-2.0`, `parakeet-ultra`, or `whisper-large-v3-turbo`.
 
 See the full 5-domain Japanese ASR benchmark in [docs/benchmarks/ja-models-2026-12-06.md](docs/benchmarks/ja-models-2026-12-06.md) and model sources/licenses in [docs/MODELS.md](docs/MODELS.md). Kitsune is CC BY-NC 4.0 (non-commercial use only).
 
