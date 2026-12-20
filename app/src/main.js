@@ -129,6 +129,7 @@ const MODEL_HINTS = {
   "kitsune-p0.3b": "m03",
   "kanaria-v1.0": "mKanaria",
   "parakeet-ja": "mParakeetJa",
+  "haas-ja-v1.5": "mHaasJa15",
   "haas-ja-v1.0": "mHaasJa",
   "cohere-2.0-nano": "mCohereNano",
   "cohere-2.0": "mCohere2",

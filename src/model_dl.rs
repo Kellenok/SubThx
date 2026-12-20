@@ -23,19 +23,6 @@ pub struct Source {
     pub files: Option<&'static [(&'static str, u64, &'static str)]>,
 }
 
-/// Pinned files from Sanami/haas-ja-onnx (fp16 for GPU, int8dyn_mm for CPU, SentencePiece tokenizer).
-const HAAS_JA_V1_FILES: &[(&str, u64, &str)] = &[
-    ("tokenizer.model", 279_711, "9bd7bcdff62e43200001cd4c258d22e475b7b3b1e0f64f8be8e6e046f402f38c"),
-    ("fp16/encoder.onnx", 42_205_249, "7a97385c7d83541d43ed2b40549307af8e4618da79c3b2b9c622e47b98e7c0ab"),
-    ("fp16/encoder.onnx.data", 1_217_707_520, "7a96f9f6ad721dee4afdc5741ba3c68f10aadb4333c77b1c6b231253b781d25d"),
-    ("fp16/decoder_joint.onnx", 146_608, "dff2125313a125ec72cd72679430f062ea4c57daff13b6b31023bb90d52a6bf1"),
-    ("fp16/decoder_joint.onnx.data", 19_234_316, "aff781e9a3026b424e29f3307cd02caeec52cbedc81a9923a6b9d5ecd3c386d1"),
-    ("int8dyn_mm/encoder.onnx", 3_290_376, "c7b06fc8c46a6f81c19042c951c044f328b146e98bff7ec8b597ce5054ab4d21"),
-    ("int8dyn_mm/encoder.onnx.data", 878_346_240, "7f685192e80f31896df46a6230a0d7a2fd3e77eeaa452f5b84c4956383f32301"),
-    ("int8dyn_mm/decoder_joint.onnx", 195_374, "f98b6a11912296d7939825cd72ce599fbdcbdbb8f9bf01085aa2c60c37bd0d76"),
-    ("int8dyn_mm/decoder_joint.onnx.data", 12_860_952, "fd6e3e4431a3d4aa6264a20376f9e1da7f8667b7817b7ea6edc0ec8de2b7928c"),
-];
-
 /// The source of a catalog model (None: not published).
 pub fn source(id: &str) -> Option<Source> {
     let sub = |repo: &'static str, extra: &'static [&'static str]| Source {
@@ -50,13 +37,7 @@ pub fn source(id: &str) -> Option<Source> {
         "kanaria-v1.0" => sub("subthx/kanaria-onnx", &[]),
         "parakeet-ultra" | "parakeet-redux" => sub("subthx/parakeet-v3-onnx", &["nemo128_fbanks.npy"]),
         "cohere-2.0-nano" | "cohere-2.0" => sub("subthx/cohere-transcribe-2.0-onnx", &["nemo128_fbanks.npy"]),
-        "haas-ja-v1.0" => Source {
-            repo: "Sanami/haas-ja-onnx",
-            folder: id.to_string(),
-            extra: &["nemo128_fbanks.npy"],
-            extra_repo: Some("subthx/parakeet-v3-onnx"),
-            files: Some(HAAS_JA_V1_FILES),
-        },
+        "haas-ja-v1.5" => sub("subthx/haas-ja-v1.5-onnx", &["nemo128_fbanks.npy"]),
         "whisper-ja-anime-v0.3" => sub("subthx/whisper-ja-anime-onnx", &[]),
         "whisper-large-v3-turbo" => sub("subthx/whisper-large-v3-turbo-onnx", &[]),
         "whisper-thewhisper-large-v3-turbo" => sub("subthx/thewhisper-large-v3-turbo-onnx", &[]),
@@ -73,6 +54,7 @@ pub fn hf_url(id: &str) -> Option<String> {
         "kitsune-p0.3b" => "Multy123/kitsune-transcribe-p0.3b-ja",
         "kanaria-v1.0" => "Parakeet-Inc/kanaria",
         "parakeet-ja" => "nvidia/parakeet-tdt_ctc-0.6b-ja",
+        "haas-ja-v1.5" => "third-intelligence/Haas-ja-v1.5",
         "haas-ja-v1.0" => "Sanami/haas-ja-onnx",
         "parakeet-ultra" | "parakeet-redux" => "nvidia/parakeet-tdt-0.6b-v3",
         "cohere-2.0-nano" => "CohereLabs/cohere-transcribe-2.0-nano",
