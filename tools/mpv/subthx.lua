@@ -25,7 +25,9 @@ local opts = {
     token = "",              -- optional Bearer token if `subthx serve --token` is used
     language = "",           -- ISO 639-1 (e.g. "ja", "en"); empty = server model's default
     hotkey = "Ctrl+t",
-    chunk_sec = 25,          -- length of one live chunk in seconds
+    first_chunk_sec = 6,     -- smaller first live chunk so subtitles appear quickly
+    live_chunk_sec = 10,     -- chunk length for live HLS/broadcast streams
+    chunk_sec = 25,          -- length of one VOD/local/torrent live chunk in seconds
     lookahead_sec = 30,      -- keep live subtitles buffered this far ahead of time-pos
     overlap_sec = 3,         -- overlap between consecutive live chunks
     autostart_live = false,  -- automatically start live mode on streams/torrents
@@ -65,7 +67,14 @@ local state = {
     loaded_end = 0,          -- max cue.stop currently loaded in mpv track
     gen = 0,                 -- incremented on seek / file change / cancel
     seek_wait_until = 0,
-    dump_cache_failed = false,
+    dump_cache_fails = 0,    -- consecutive dump-cache failures (switch to fallback at >= 3)
+    live_chunks_done = 0,    -- number of live chunks dispatched since start/seek
+    -- Continuous single-ffmpeg PCM capture for Live HLS streams (avoids -live_start_index -1 drift)
+    live_cmd = nil,
+    live_pcm_path = nil,
+    live_pcm_start = 0,
+    live_pcm_offset = 0,
+    live_pcm_gen = -1,
     temp_files = {},
     active_job_id = nil,
 }
@@ -119,6 +128,56 @@ local function read_file(path)
     local s = f:read("*a")
     f:close()
     return s
+end
+
+-- Parse RIFF WAVE header to get exact `data` chunk duration (handles extra LIST/INFO chunks)
+local function wav_duration_sec(wav_path, fallback_dur)
+    local f = io.open(wav_path, "rb")
+    if not f then return fallback_dur end
+    local hdr = f:read(256) or ""
+    local size = f:seek("end") or 0
+    f:close()
+    local byte_rate = 32000.0
+    if #hdr >= 44 and hdr:sub(1, 4) == "RIFF" and hdr:sub(9, 12) == "WAVE" then
+        local pos = 13
+        while pos + 7 <= #hdr do
+            local cid = hdr:sub(pos, pos + 3)
+            local b1, b2, b3, b4 = hdr:byte(pos + 4, pos + 7)
+            local csize = b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+            if cid == "fmt " and pos + 23 <= #hdr then
+                local r1, r2, r3, r4 = hdr:byte(pos + 16, pos + 19)
+                local br = r1 + r2 * 256 + r3 * 65536 + r4 * 16777216
+                if br > 0 then byte_rate = br end
+            elseif cid == "data" then
+                if csize > 0 and csize <= size then
+                    return csize / byte_rate
+                end
+                local remain = size - (pos + 7)
+                if remain > 0 then return remain / byte_rate end
+                break
+            end
+            pos = pos + 8 + csize + (csize % 2)
+        end
+    end
+    if size > 44 then return (size - 44) / byte_rate end
+    return fallback_dur
+end
+
+local function u32_le(n)
+    return string.char(
+        n % 256,
+        math.floor(n / 256) % 256,
+        math.floor(n / 65536) % 256,
+        math.floor(n / 16777216) % 256
+    )
+end
+
+local function make_wav_header(data_len)
+    -- 16 kHz, mono, 16-bit signed PCM (byte rate 32000, block align 2)
+    return "RIFF" .. u32_le(36 + data_len) .. "WAVE"
+        .. "fmt " .. u32_le(16) .. string.char(1, 0, 1, 0)
+        .. u32_le(16000) .. u32_le(32000) .. string.char(2, 0, 16, 0)
+        .. "data" .. u32_le(data_len)
 end
 
 -- ---------------------------------------------------------------------------
@@ -325,13 +384,25 @@ local function curl_base_args()
     return a
 end
 
+local function check_server_health(cb)
+    local url = opts.server_url:gsub("/+$", "") .. "/v1/health"
+    local args = { opts.curl, "-sS", "--max-time", "1.5", "--fail" }
+    if opts.token and opts.token ~= "" then
+        table.insert(args, "-H")
+        table.insert(args, "Authorization: Bearer " .. opts.token)
+    end
+    table.insert(args, url)
+    run_async(args, function(status)
+        cb(status == 0)
+    end)
+end
+
 -- ---------------------------------------------------------------------------
 -- 7. Live mode: extract chunk (dump-cache -> ffmpeg -> fallback) -> SubThx
 -- ---------------------------------------------------------------------------
-local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen, is_live_fallback)
-    local winfo = utils.file_info(wav_path)
-    local wav_dur = (winfo and winfo.size and winfo.size > 44) and ((winfo.size - 44) / 32000.0) or (chunk_end - actual_start)
-    local actual_end = math.min(chunk_end, actual_start + wav_dur)
+local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen, is_live_continuous)
+    local wav_dur = wav_duration_sec(wav_path, chunk_end - actual_start)
+    local actual_end = is_live_continuous and (actual_start + wav_dur) or math.min(chunk_end, actual_start + wav_dur)
     local url = opts.server_url:gsub("/+$", "") .. "/v1/audio/transcriptions"
     local args = curl_base_args()
     table.insert(args, "-X"); table.insert(args, "POST")
@@ -354,19 +425,11 @@ local function transcribe_wav_chunk(wav_path, actual_start, chunk_end, gen, is_l
             osd("server error (" .. msg .. ")", 4)
             return
         end
+        state.live_chunks_done = state.live_chunks_done + 1
         local parsed = parse_srt(stdout)
-        local offset = actual_start
-        if is_live_fallback and #parsed > 0 then
-            -- If cues still landed in the past relative to current live time-pos, shift to now.
-            local now_pos = mp.get_property_number("time-pos")
-            if now_pos and (actual_start + parsed[#parsed].stop) < (now_pos - 0.5) then
-                offset = now_pos - parsed[1].start
-                actual_end = now_pos
-            end
-        end
-        local _, last_end = merge_cues(parsed, offset)
-        if is_live_fallback then
-            state.cursor = math.max(state.cursor, last_end or actual_end)
+        local _, last_end = merge_cues(parsed, actual_start)
+        if is_live_continuous then
+            state.cursor = math.max(state.cursor, actual_end)
             sync_subtitles()
             return
         end
@@ -435,12 +498,12 @@ local function probe_start_time_and_convert(mkv_path, t0, t1, gen)
             local min_bytes = 16000
             if f_status ~= 0 or not winfo or not winfo.size or winfo.size < min_bytes then
                 os.remove(wav_path)
-                -- Remember dump-cache failed on this stream so subsequent chunks skip it
-                state.dump_cache_failed = true
+                state.dump_cache_fails = state.dump_cache_fails + 1
                 fallback_ffmpeg_extract(t0, t1, gen)
                 return
             end
-            transcribe_wav_chunk(wav_path, actual_start, t1, gen)
+            state.dump_cache_fails = 0
+            transcribe_wav_chunk(wav_path, actual_start, t1, gen, false)
         end)
     end)
 end
@@ -515,60 +578,153 @@ local function is_live_hls(url_or_path)
     return false
 end
 
+local function stop_live_pcm_capture()
+    local old_pcm = state.live_pcm_path
+    if state.live_cmd then
+        pcall(mp.abort_async_command, state.live_cmd)
+        state.live_cmd = nil
+    end
+    state.live_pcm_path = nil
+    state.live_pcm_start = 0
+    state.live_pcm_offset = 0
+    state.live_pcm_gen = -1
+    if old_pcm then
+        if not os.remove(old_pcm) then
+            -- On Windows ffmpeg may still hold the file handle briefly after abort
+            mp.add_timeout(0.8, function() os.remove(old_pcm) end)
+        end
+    end
+end
+
+local function append_http_headers(args, input_url)
+    if not input_url:match("^https?://") then return end
+    local ua = mp.get_property("user-agent")
+    if ua and ua ~= "" then
+        table.insert(args, "-user_agent"); table.insert(args, ua)
+    end
+    local hdrs = {}
+    local ref = mp.get_property("referrer")
+    if ref and ref ~= "" then
+        table.insert(hdrs, "Referer: " .. ref)
+    end
+    local fields = mp.get_property_native("http-header-fields")
+    if type(fields) == "table" then
+        for _, f in ipairs(fields) do
+            if type(f) == "string" and f ~= "" then
+                table.insert(hdrs, f)
+            end
+        end
+    end
+    if #hdrs > 0 then
+        table.insert(args, "-headers"); table.insert(args, table.concat(hdrs, "\r\n") .. "\r\n")
+    end
+end
+
+local function start_live_pcm_capture(gen)
+    local input_url, is_audio_only = resolve_ffmpeg_audio_input()
+    if not input_url then
+        state.busy = false
+        return false
+    end
+    stop_live_pcm_capture()
+    local pcm_path = track_temp("live_stream_" .. gen .. ".pcm")
+    local anchor = mp.get_property_number("demuxer-cache-time") or mp.get_property_number("time-pos") or 0
+    local pos_now = mp.get_property_number("time-pos") or 0
+    local args = { opts.ffmpeg, "-y", "-v", "error" }
+    append_http_headers(args, input_url)
+    table.insert(args, "-live_start_index"); table.insert(args, "-1")
+    table.insert(args, "-i"); table.insert(args, input_url)
+    if not is_audio_only then
+        table.insert(args, "-map"); table.insert(args, "0:a:0")
+    end
+    table.insert(args, "-vn")
+    table.insert(args, "-ac"); table.insert(args, "1")
+    table.insert(args, "-ar"); table.insert(args, "16000")
+    table.insert(args, "-f"); table.insert(args, "s16le")
+    table.insert(args, "-acodec"); table.insert(args, "pcm_s16le")
+    table.insert(args, pcm_path)
+
+    state.live_pcm_path = pcm_path
+    state.live_pcm_start = anchor
+    state.live_pcm_offset = 0
+    state.live_pcm_gen = gen
+    if anchor - pos_now > 3.0 then
+        local m = math.floor(anchor / 60)
+        local s = math.floor(anchor % 60)
+        osd(string.format("Live ON (capturing from live edge %d:%02d, +%ds ahead)", m, s, math.floor(anchor - pos_now)), 4)
+    end
+    state.live_cmd = run_async(args, function(status, _, stderr)
+        if state.live_pcm_gen == gen then
+            state.live_cmd = nil
+            if state.live_enabled and status ~= 0 then
+                osd("live capture stopped: " .. (stderr or ""):gsub("%s+", " "):sub(1, 80), 4)
+            end
+        end
+    end)
+    return true
+end
+
+local function poll_live_pcm_chunk(gen)
+    if not state.live_pcm_path or state.live_pcm_gen ~= gen then
+        return start_live_pcm_capture(gen)
+    end
+    local info = utils.file_info(state.live_pcm_path)
+    if not info or not info.size then return false end
+    local want_sec = (state.live_chunks_done == 0) and opts.first_chunk_sec or opts.live_chunk_sec
+    local want_bytes = math.floor(want_sec * 32000)
+    -- Align to 2-byte sample boundary
+    local avail = info.size - state.live_pcm_offset
+    avail = avail - (avail % 2)
+    if avail < want_bytes then return false end
+
+    local f = io.open(state.live_pcm_path, "rb")
+    if not f then return false end
+    f:seek("set", state.live_pcm_offset)
+    local pcm_data = f:read(avail)
+    f:close()
+    if not pcm_data or #pcm_data < 3200 then return false end
+
+    local chunk_start = state.live_pcm_start + (state.live_pcm_offset / 32000.0)
+    local chunk_dur = #pcm_data / 32000.0
+    -- Keep overlap_sec of PCM so words crossing chunk boundaries aren't cut cleanly
+    local overlap_bytes = math.floor(opts.overlap_sec * 32000)
+    overlap_bytes = overlap_bytes - (overlap_bytes % 2)
+    local advance = math.max(0, #pcm_data - overlap_bytes)
+    state.live_pcm_offset = state.live_pcm_offset + advance
+
+    local wav_path = track_temp("live_chunk_" .. gen .. "_" .. math.floor(chunk_start) .. ".wav")
+    if not write_file(wav_path, make_wav_header(#pcm_data) .. pcm_data) then
+        return false
+    end
+    state.busy = true
+    transcribe_wav_chunk(wav_path, chunk_start, chunk_start + chunk_dur, gen, true)
+    return true
+end
+
 fallback_ffmpeg_extract = function(t0, t1, gen)
     local input_url, is_audio_only = resolve_ffmpeg_audio_input()
     if not input_url then
         state.busy = false
         return
     end
-    local is_live_stream = is_live_hls(input_url)
+    if is_live_hls(input_url) then
+        -- Use one continuous ffmpeg capture for Live HLS instead of respawning -live_start_index -1
+        state.busy = false
+        poll_live_pcm_chunk(gen)
+        return
+    end
     local wav_path = track_temp("chunk_" .. gen .. "_" .. math.floor(t0) .. ".wav")
     local dur = math.max(1, t1 - t0)
     local args = { opts.ffmpeg, "-y", "-v", "error" }
-    if input_url:match("^https?://") then
-        local ua = mp.get_property("user-agent")
-        if ua and ua ~= "" then
-            table.insert(args, "-user_agent"); table.insert(args, ua)
-        end
-        local hdrs = {}
-        local ref = mp.get_property("referrer")
-        if ref and ref ~= "" then
-            table.insert(hdrs, "Referer: " .. ref)
-        end
-        local fields = mp.get_property_native("http-header-fields")
-        if type(fields) == "table" then
-            for _, f in ipairs(fields) do
-                if type(f) == "string" and f ~= "" then
-                    table.insert(hdrs, f)
-                end
-            end
-        end
-        if #hdrs > 0 then
-            table.insert(args, "-headers"); table.insert(args, table.concat(hdrs, "\r\n") .. "\r\n")
-        end
-    end
-    local live_start = t0
-    if is_live_stream then
-        -- Live HLS/broadcast streams start at the live edge (which in mpv's timeline is
-        -- demuxer-cache-time, ~10-15s ahead of time-pos). Capture from the newest HLS segment
-        -- and anchor cue timestamps to demuxer-cache-time so they arrive BEFORE mpv plays them.
-        local cache_edge = mp.get_property_number("demuxer-cache-time")
-        if cache_edge and cache_edge > t0 then
-            live_start = math.max(t0, cache_edge - 2.0)
-        end
-        table.insert(args, "-live_start_index"); table.insert(args, "-1")
-        table.insert(args, "-i"); table.insert(args, input_url)
-        table.insert(args, "-t"); table.insert(args, string.format("%.3f", math.min(dur, 6)))
-    else
-        -- Single input -ss is sample-accurate in modern ffmpeg and avoids
-        -- double-shift drift from DASH/fMP4 keyframe & start_time offsets.
-        table.insert(args, "-ss"); table.insert(args, string.format("%.3f", t0))
-        table.insert(args, "-i"); table.insert(args, input_url)
-        table.insert(args, "-t"); table.insert(args, string.format("%.3f", dur))
-    end
+    append_http_headers(args, input_url)
+    -- Single input -ss is sample-accurate in modern ffmpeg and avoids
+    -- double-shift drift from DASH/fMP4 keyframe & start_time offsets.
+    table.insert(args, "-ss"); table.insert(args, string.format("%.3f", t0))
+    table.insert(args, "-i"); table.insert(args, input_url)
+    table.insert(args, "-t"); table.insert(args, string.format("%.3f", dur))
     if not is_audio_only then
         local ff_idx = mp.get_property_number("current-tracks/audio/ff-index")
-        if ff_idx and not is_live_stream then
+        if ff_idx then
             table.insert(args, "-map")
             table.insert(args, "0:" .. tostring(ff_idx))
         else
@@ -594,8 +750,7 @@ fallback_ffmpeg_extract = function(t0, t1, gen)
             osd("audio extract failed: " .. (stderr or ""):sub(1, 80), 4)
             return
         end
-        local c_end = is_live_stream and (live_start + math.min(dur, 6)) or t1
-        transcribe_wav_chunk(wav_path, live_start, c_end, gen, is_live_stream)
+        transcribe_wav_chunk(wav_path, t0, t1, gen, false)
     end)
 end
 
@@ -609,28 +764,45 @@ local function extract_next_chunk()
     local duration = mp.get_property_number("duration")
     local path = mp.get_property("path") or ""
     local is_live_stream = is_live_hls(path)
+    local gen = state.gen
+
+    -- If continuous Live HLS capture is already running, keep draining PCM slices from it
+    if is_live_stream and state.live_pcm_path and state.live_pcm_gen == gen then
+        poll_live_pcm_chunk(gen)
+        return
+    end
 
     state.cursor = advance_past_done(math.max(state.cursor, pos))
     if not is_live_stream and duration and duration > 0 and state.cursor >= duration - 0.5 then return end
     if (state.cursor - pos) >= opts.lookahead_sec then return end
 
     local t0 = state.cursor
-    local step = is_live_stream and math.min(opts.chunk_sec, 10) or opts.chunk_sec
+    local step
+    if state.live_chunks_done == 0 then
+        step = opts.first_chunk_sec
+    elseif is_live_stream then
+        step = opts.live_chunk_sec
+    else
+        step = opts.chunk_sec
+    end
     local t1 = t0 + step
     if not is_live_stream and duration and duration > 0 and t1 > duration then t1 = duration end
     if t1 - t0 < 1.0 then return end
+
+    local use_fallback = is_local_file(path) or state.dump_cache_fails >= 3
 
     -- Wait for demuxer cache on network streams/torrents and live HLS streams (when dump-cache works)
     if not is_local_file(path) then
         local cache_end = mp.get_property_number("demuxer-cache-time")
         if not is_live_stream then
-            if cache_end and cache_end < t0 + 5.0 then
+            local min_ahead = (state.live_chunks_done == 0) and math.min(opts.first_chunk_sec, 4.0) or 5.0
+            if cache_end and cache_end < t0 + min_ahead then
                 return
             end
             if cache_end and cache_end < t1 then
-                t1 = math.max(t0 + 5.0, cache_end - 0.5)
+                t1 = math.max(t0 + min_ahead, cache_end - 0.5)
             end
-        elseif not state.dump_cache_failed and cache_end then
+        elseif not use_fallback and cache_end then
             if cache_end < t0 + 4.0 then
                 return
             end
@@ -641,11 +813,10 @@ local function extract_next_chunk()
     end
 
     state.busy = true
-    local gen = state.gen
-    -- For local files or streams where dump-cache already failed, extract directly via ffmpeg.
+    -- For local files or streams where dump-cache failed 3+ times in a row, extract via ffmpeg.
     -- Always try dump-cache first on network streams (including YouTube edl:// VOD & Live HLS)
     -- so we read the exact buffered packets from mpv's RAM cache with zero live-edge drift.
-    if is_local_file(path) or state.dump_cache_failed then
+    if use_fallback then
         fallback_ffmpeg_extract(t0, t1, gen)
         return
     end
@@ -661,7 +832,7 @@ local function extract_next_chunk()
             probe_start_time_and_convert(dump_path, t0, t1, gen)
         else
             os.remove(dump_path)
-            state.dump_cache_failed = true
+            state.dump_cache_fails = state.dump_cache_fails + 1
             fallback_ffmpeg_extract(t0, t1, gen)
         end
     end)
@@ -725,44 +896,52 @@ local function run_full_job(mode, word_timestamps)
     end
 
     -- Stop live mode if it was running
+    stop_live_pcm_capture()
     state.live_enabled = false
     state.gen = state.gen + 1
     local gen = state.gen
 
-    local req_path = track_temp("job_" .. gen .. ".json")
-    local json_body = utils.format_json(payload)
-    if not write_file(req_path, json_body) then
-        osd("failed to write request temp file", 4)
-        return
-    end
-
-    local url = opts.server_url:gsub("/+$", "") .. "/v1/jobs?wait=true&format=srt"
-    local args = curl_base_args()
-    table.insert(args, "-X"); table.insert(args, "POST")
-    table.insert(args, "-H"); table.insert(args, "Content-Type: application/json; charset=utf-8")
-    table.insert(args, "--data-binary"); table.insert(args, "@" .. req_path)
-    table.insert(args, url)
-
-    run_async(args, function(status, stdout, stderr)
-        os.remove(req_path)
+    check_server_health(function(ok)
         if gen ~= state.gen then return end
-        if status ~= 0 then
-            local msg = (stderr ~= "" and stderr or stdout):gsub("%s+", " "):sub(1, 140)
-            osd("failed: " .. msg, 5)
+        if not ok then
+            osd("server not running at " .. opts.server_url .. " (start SubThx GUI or `subthx serve`)", 5)
             return
         end
-        if not stdout or stdout:gsub("%s+", "") == "" then
-            osd("no speech detected", 4)
+        local req_path = track_temp("job_" .. gen .. ".json")
+        local json_body = utils.format_json(payload)
+        if not write_file(req_path, json_body) then
+            osd("failed to write request temp file", 4)
             return
         end
-        local out_srt = track_temp((mode == "sync" and "retimed_" or "gen_") .. gen .. ".srt")
-        if not write_file(out_srt, stdout) then
-            osd("failed to write temp srt", 4)
-            return
-        end
-        local title = mode == "sync" and "SubThx Retimed" or "SubThx"
-        mp.commandv("sub-add", out_srt, "select", title)
-        osd(mode == "sync" and "retimed subtitles loaded" or "subtitles ready", 3)
+
+        local url = opts.server_url:gsub("/+$", "") .. "/v1/jobs?wait=true&format=srt"
+        local args = curl_base_args()
+        table.insert(args, "-X"); table.insert(args, "POST")
+        table.insert(args, "-H"); table.insert(args, "Content-Type: application/json; charset=utf-8")
+        table.insert(args, "--data-binary"); table.insert(args, "@" .. req_path)
+        table.insert(args, url)
+
+        run_async(args, function(status, stdout, stderr)
+            os.remove(req_path)
+            if gen ~= state.gen then return end
+            if status ~= 0 then
+                local msg = (stderr ~= "" and stderr or stdout):gsub("%s+", " "):sub(1, 140)
+                osd("failed: " .. msg, 5)
+                return
+            end
+            if not stdout or stdout:gsub("%s+", "") == "" then
+                osd("no speech detected", 4)
+                return
+            end
+            local out_srt = track_temp((mode == "sync" and "retimed_" or "gen_") .. gen .. ".srt")
+            if not write_file(out_srt, stdout) then
+                osd("failed to write temp srt", 4)
+                return
+            end
+            local title = mode == "sync" and "SubThx Retimed" or "SubThx"
+            mp.commandv("sub-add", out_srt, "select", title)
+            osd(mode == "sync" and "retimed subtitles loaded" or "subtitles ready", 3)
+        end)
     end)
 end
 
@@ -770,16 +949,29 @@ end
 -- 9. Live controls & native mpv menu (`mp.input.select`)
 -- ---------------------------------------------------------------------------
 local function start_live()
+    stop_live_pcm_capture()
     state.gen = state.gen + 1
-    state.live_enabled = true
-    state.busy = false
-    state.cursor = mp.get_property_number("time-pos") or 0
-    state.seek_wait_until = 0
-    osd("Live ON (buffering...)", 2.5)
-    extract_next_chunk()
+    local gen = state.gen
+    osd("checking server...", 1.5)
+    check_server_health(function(ok)
+        if gen ~= state.gen then return end
+        if not ok then
+            osd("server not running at " .. opts.server_url .. " (start SubThx GUI or `subthx serve`)", 5)
+            return
+        end
+        state.live_enabled = true
+        state.busy = false
+        state.live_chunks_done = 0
+        state.dump_cache_fails = 0
+        state.cursor = mp.get_property_number("time-pos") or 0
+        state.seek_wait_until = 0
+        osd("Live ON (buffering...)", 2.5)
+        extract_next_chunk()
+    end)
 end
 
 local function stop_live()
+    stop_live_pcm_capture()
     state.live_enabled = false
     state.gen = state.gen + 1
     state.busy = false
@@ -878,14 +1070,23 @@ end)
 
 mp.register_event("seek", function()
     if not state.live_enabled then return end
+    -- Keep continuous Live HLS capture running across seeks: restarting -live_start_index -1
+    -- would jump forward to the newest edge and lose the already-recorded timeline.
+    if state.live_pcm_path and state.live_cmd then
+        return
+    end
+    stop_live_pcm_capture()
     state.gen = state.gen + 1
     state.busy = false
+    state.live_chunks_done = 0
+    state.dump_cache_fails = 0
     local pos = mp.get_property_number("time-pos") or 0
     state.cursor = advance_past_done(pos)
     state.seek_wait_until = mp.get_time() + 0.5
 end)
 
 local function reset_state()
+    stop_live_pcm_capture()
     state.live_enabled = false
     state.busy = false
     state.gen = state.gen + 1
@@ -897,15 +1098,19 @@ local function reset_state()
     state.needs_reload = false
     state.loaded_end = 0
     state.seek_wait_until = 0
-    state.dump_cache_failed = false
+    state.dump_cache_fails = 0
+    state.live_chunks_done = 0
     cleanup_temps()
 end
 
 local last_aid = nil
 mp.observe_property("aid", "number", function(_, val)
     if state.live_enabled and last_aid ~= nil and val ~= last_aid then
+        stop_live_pcm_capture()
         state.gen = state.gen + 1
         state.busy = false
+        state.live_chunks_done = 0
+        state.dump_cache_fails = 0
         state.done_ranges = {}
         state.cues = {}
         state.loaded_end = 0
@@ -917,7 +1122,10 @@ mp.observe_property("aid", "number", function(_, val)
 end)
 
 mp.register_event("end-file", reset_state)
-mp.register_event("shutdown", cleanup_temps)
+mp.register_event("shutdown", function()
+    stop_live_pcm_capture()
+    cleanup_temps()
+end)
 
 mp.register_event("file-loaded", function()
     reset_state()
